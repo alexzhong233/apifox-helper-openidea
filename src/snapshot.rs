@@ -22,7 +22,11 @@ fn key(root: &str) -> String {
 }
 
 impl Snapshot {
-    pub fn new(project_root: String, export: Export) -> Result<Self, Error> {
+    pub fn new(project_root: String, mut export: Export) -> Result<Self, Error> {
+        // 侧栏与快照仅从 endpoints[*].operation 和 components.schemas 渲染，避免重复保留庞大的 document.paths。
+        if export.document.is_object() {
+            export.document["paths"] = serde_json::json!({});
+        }
         let scanned_at_ms = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .map_err(|e| Error::Failed(format!("无法读取扫描时间：{e}")))?

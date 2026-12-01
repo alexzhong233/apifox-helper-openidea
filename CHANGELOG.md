@@ -1,5 +1,10 @@
 # 更新记录
 
+## 0.1.19 — 2026-12-01
+
+- 侧栏「Apifox 设置」新增只写式访问令牌输入与清除（公网 `apifox_token` / 私有化 `apifox_private_token` 直接写入系统密钥库，不落盘明文、不回传页面），并补全所有缺令牌与权限提示的 OpenIDEA `Settings → Plugins → Apifox Helper for OpenIDEA → Secrets` 路径（#2）。
+- 精简侧栏与扫描快照中冗余的 `document.paths`，并对超过 4 MiB 的侧栏响应按 UTF-8 边界自动分片传输与重组，修复大项目扫描触发宿主 `8388608` 字节（8 MiB）单条消息上限报错（#2）。
+
 ## 0.1.18 — 2026-11-26
 
 - 修复 Maven 父子 POM 版本解析优先级：按祖先父 POM / 导入 BOM → 当前子 POM 顺序合并 `<properties>` 与 `<dependencyManagement>`，使子 POM 的显式管理版本、属性覆盖与导入 BOM 正确覆盖父 POM 继承版本，避免在省略直接依赖 `<version>` 时静默读取旧版外部 JAR 模型。

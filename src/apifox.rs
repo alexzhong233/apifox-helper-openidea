@@ -204,7 +204,7 @@ pub fn list_projects(config: &Config) -> Result<ProjectList, Error> {
     let request = project_list_request(config, false)?;
     if !host::secret_is_set(config.token_name()) {
         return Err(format!(
-            "请在插件 Secrets 中设置 {}，并允许访问目标服务器",
+            "未设置访问令牌（{}）。请点右上角「Apifox 设置」直接保存，或在 OpenIDEA 的 Settings → Plugins → Apifox Helper for OpenIDEA → Secrets 中配置，并允许 secrets 与目标服务器网络权限",
             config.token_name()
         )
         .into());
@@ -341,7 +341,11 @@ pub fn outcome(status: u16, body: &str) -> Result<String, Error> {
 }
 pub fn upload(config: &Config, doc: &Value) -> Result<String, Error> {
     if !host::secret_is_set(config.token_name()) {
-        return Err(format!("请在插件 Secrets 中设置 {}", config.token_name()).into());
+        return Err(format!(
+            "未设置访问令牌（{}）。请在侧栏「Apifox 设置」保存，或在 OpenIDEA 的 Settings → Plugins → Apifox Helper for OpenIDEA → Secrets 中配置",
+            config.token_name()
+        )
+        .into());
     }
     let resp = host::fetch(&import_request(config, doc)?)?;
     outcome(resp.status, &resp.text())

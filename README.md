@@ -96,9 +96,9 @@ public ResponseEntity<Result<Page<User>>> list()
 ### 配置 Apifox 同步
 
 1. 在 Apifox 的账号设置中创建 **API 访问令牌**。
-2. 在 **Settings → Plugins → Apifox Helper → Secrets** 中配置 `Apifox Access Token`，允许 `secrets` 和 `net:api.apifox.com`。
+2. 在侧栏 **Apifox 设置 → 访问令牌** 中直接粘贴保存（或在 **Settings → Plugins → Apifox Helper for OpenIDEA → Secrets** 中配置 `Apifox Access Token`），允许 `secrets` 和 `net:api.apifox.com` 权限。
 
-   私有化部署：改为设置 `Apifox Private Access Token`，在侧栏 **Apifox 设置 → 私有化 API 地址** 填入管理员提供的 HTTPS 根地址（可带端口或反向代理前缀，不含接口路径），允许 `net:ask` 并授权目标主机。重新选择项目或手填项目 ID 后保存。留空切回公网；该地址不改变接口调试地址。私有化令牌是插件级密钥，多个私服不分别保存令牌；切换实例前请更换对应令牌。
+   私有化部署：在侧栏 **Apifox 设置 → 私有化 API 地址** 填入管理员提供的 HTTPS 根地址（可带端口或反向代理前缀，不含接口路径），在 **私有化令牌** 中直接保存（或在插件 Secrets 中设置 `Apifox Private Access Token`），允许 `net:ask` 并授权目标主机。重新选择项目或手填项目 ID 后保存。留空切回公网；该地址不改变接口调试地址。私有化令牌是插件级密钥，多个私服不分别保存令牌；切换实例前请更换对应令牌。
 
 3. 打开侧栏 **Apifox 设置 → 同步项目**。首次点开自动加载项目，可按项目名、团队或 ID 搜索；选中后弹层自动收起，也可以手动填写 ID。
 4. 按需填写接口目录、模型目录、分支和模块 ID，点击 **保存项目配置**。调试地址和默认请求头在接口的 **调试 → 调试设置** 中单独保存。
@@ -122,7 +122,7 @@ public ResponseEntity<Result<Page<User>>> list()
 | `project.write`                   | 是   | 用户执行导出时写入 OpenAPI 文件                                             |
 | `editor.read`                     | 是   | 读取光标位置和未保存的编辑缓冲区                                            |
 | `storage`                         | 是   | 按本地项目根目录保存同步配置                                                |
-| `secrets`                         | 否   | 检查访问令牌是否已设置，并由宿主注入请求头                                  |
+| `secrets`                         | 否   | 检查/保存/清除系统密钥库中的访问令牌，并由宿主注入请求头                     |
 | `clipboard`                       | 否   | 点击“复制 cURL / OpenAPI”时写入系统剪贴板                                   |
 | `fs.read:~/.m2/repository`        | 否   | 按需读取本地 Maven 仓库依赖 JAR（`-sources.jar` / `.class`）以补全外部模型  |
 | `fs.read:~/.gradle/caches`        | 否   | 按需读取本地 Gradle 缓存依赖 JAR（`-sources.jar` / `.class`）以补全外部模型 |

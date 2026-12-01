@@ -74,7 +74,8 @@ fn snapshots_are_isolated_by_local_root_and_partial_commands_do_not_replace_them
     assert!(message(&h, json!({"op":"init"}))["snapshot"].is_null());
     h.add_file("src/Api.java", &api("/other"));
     let b = message(&h, json!({"op":"scan"}));
-    assert!(b["export"]["document"]["paths"].get("/other").is_some());
+    assert_eq!(b["export"]["endpoints"][0]["path"], "/other");
+    assert_eq!(b["export"]["document"]["paths"], json!({}));
     h.set_project_root(Some("/project"));
     let restored = message(&h, json!({"op":"init"}));
     assert_eq!(restored["snapshot"]["export"], a["export"]);

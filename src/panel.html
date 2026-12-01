@@ -595,15 +595,37 @@
         margin: 2px 0;
         font-size: 11px;
       }
+      .token-field {
+        display: grid;
+        gap: 4px;
+      }
+      .token-controls {
+        display: flex;
+        gap: 6px;
+        align-items: center;
+      }
+      .token-controls input {
+        flex: 1;
+        min-width: 0;
+      }
+      .token-controls button {
+        flex: 0 0 auto;
+      }
+      .token-field #token {
+        margin: 2px 0 0;
+        font-size: 11px;
+      }
       @media (min-width: 300px) {
         #settings .config-row,
-        #settings .project-field {
+        #settings .project-field,
+        #settings .token-field {
           grid-template-columns: 8em minmax(0, 1fr);
           align-items: center;
           column-gap: 8px;
         }
         #settings .project-manual,
-        #project-change-status {
+        #project-change-status,
+        #settings .token-field #token {
           grid-column: 1 / -1;
         }
         #settings .project-current {
@@ -721,6 +743,23 @@
             placeholder="留空使用公网 SaaS"
             title="填写管理员提供的 HTTPS API 根地址，可包含网关路径前缀"
         /></label>
+        <div class="token-field" id="token-field">
+          <span id="token-label">访问令牌</span>
+          <div class="token-controls">
+            <input
+              id="token-input"
+              type="password"
+              autocomplete="off"
+              spellcheck="false"
+              aria-labelledby="token-label"
+              placeholder="粘贴 Apifox API 访问令牌"
+            /><button id="save-token" type="button">保存令牌</button
+            ><button id="clear-token" type="button" class="secondary hidden">
+              清除
+            </button>
+          </div>
+          <p id="token" class="hint"></p>
+        </div>
         <div class="project-field" id="project-field">
           <span id="project-field-label">同步项目</span>
           <button
@@ -807,7 +846,6 @@
             <option value="CREATE_NEW">创建新文档</option>
           </select></label
         ><label class="config-row">文档标题<input id="title" /></label>
-        <p id="token" class="hint"></p>
         <button id="save-config">保存项目配置</button>
       </div>
     </div>
@@ -976,6 +1014,7 @@
       const clientId =
         Date.now().toString(36) + Math.random().toString(36).slice(2);
       const projectStates = new Map();
+      const pendingChunks = new Map();
       let projectRoot = null,
         requestSequence = 0,
         pendingId = null,
@@ -1170,6 +1209,9 @@
           "save-debug",
           "load-projects",
           "private_api_url",
+          "token-input",
+          "save-token",
+          "clear-token",
           "sync-current",
           "copy-spec",
           "copy-curl",
@@ -1246,9 +1288,11 @@
           });
         }
         projectRoot = nextRoot;
+        pendingChunks.clear();
         pendingId = null;
         pendingAction = null;
         lock(false);
+        $("token-input").value = "";
         closeMenu(false);
         closeProjectPicker();
         remoteProjects = [];
@@ -2341,22 +2385,63 @@
       for (const field of $("settings").querySelectorAll(
         "input,select,textarea",
       )) {
-        if (field.id === "project-filter") continue;
+        if (field.id === "project-filter" || field.id === "token-input")
+          continue;
         field.addEventListener("input", () => (configDirty = true));
         field.addEventListener("change", () => (configDirty = true));
       }
       let tokenFlags = {};
+      function activeTokenTarget() {
+        return $("private_api_url").value.trim() ? "private" : "public";
+      }
       function tokenHint() {
-        const privateMode = !!$("private_api_url").value.trim();
+        const privateMode = activeTokenTarget() === "private";
         const label = privateMode
           ? "Apifox Private Access Token"
           : "Apifox Access Token";
-        $("token").textContent = (
-          privateMode ? tokenFlags.privateTokenSet : tokenFlags.tokenSet
-        )
-          ? label + " 已设置。"
-          : "请在插件 Secrets 中设置 " + label + "。";
+        const isSet = Boolean(
+          privateMode ? tokenFlags.privateTokenSet : tokenFlags.tokenSet,
+        );
+        $("token-label").textContent = privateMode ? "私有化令牌" : "访问令牌";
+        $("token-input").placeholder = isSet
+          ? "已设置，输入新令牌可覆盖"
+          : privateMode
+            ? "粘贴私有化 Apifox 访问令牌"
+            : "粘贴 Apifox API 访问令牌";
+        $("clear-token").classList.toggle("hidden", !isSet);
+        $("token").textContent = isSet
+          ? label + " 已保存在系统密钥库。"
+          : "未设置 " +
+            label +
+            "。可在此直接保存，或在 OpenIDEA 的 Settings → Plugins → Apifox Helper for OpenIDEA → Secrets 中配置（需允许 secrets 权限）。";
       }
+      $("save-token").onclick = () => {
+        if (busy) return;
+        const value = $("token-input").value.trim();
+        if (!value) {
+          status("请先输入访问令牌", true);
+          $("token-input").focus();
+          return;
+        }
+        send({
+          op: "save-token",
+          target: activeTokenTarget(),
+          value,
+        });
+      };
+      $("clear-token").onclick = () => {
+        if (busy) return;
+        send({
+          op: "delete-token",
+          target: activeTokenTarget(),
+        });
+      };
+      $("token-input").addEventListener("keydown", (e) => {
+        if (e.key === "Enter") {
+          e.preventDefault();
+          $("save-token").click();
+        }
+      });
       function clearServerProjects() {
         remoteProjects = [];
         projectsLoaded = false;
@@ -2366,6 +2451,7 @@
       }
       $("private_api_url").addEventListener("input", () => {
         clearServerProjects();
+        $("token-input").value = "";
         for (const key of [
           "project_id",
           "endpoint_folder",
@@ -2873,8 +2959,7 @@
         }
         return parts.join("\n");
       }
-      openidea.onMessage((raw) => {
-        const v = typeof raw === "string" ? JSON.parse(raw) : raw;
+      function handleHostMessage(v) {
         if (v.op === "focus-endpoint") {
           if (v.projectRoot && projectRoot && v.projectRoot !== projectRoot)
             return;
@@ -2886,6 +2971,65 @@
         if (v.clientId !== clientId) return;
         const contextReply = v.requestId === contextId;
         if (v.requestId !== pendingId && !contextReply) return;
+        if (v.op === "chunk") {
+          const total = Number(v.total);
+          const index = Number(v.index);
+          if (
+            !Number.isInteger(total) ||
+            total <= 0 ||
+            !Number.isInteger(index) ||
+            index < 0 ||
+            index >= total ||
+            typeof v.data !== "string"
+          ) {
+            pendingChunks.delete(v.requestId);
+            if (!contextReply) {
+              pendingId = null;
+              pendingAction = null;
+              lock(false);
+            } else {
+              contextId = null;
+            }
+            status("侧栏消息分片格式无效，请重试", true);
+            return;
+          }
+          let entry = pendingChunks.get(v.requestId);
+          if (!entry || entry.total !== total) {
+            entry = { total, parts: new Array(total), received: 0 };
+            pendingChunks.set(v.requestId, entry);
+          }
+          if (entry.parts[index] === undefined) entry.received += 1;
+          entry.parts[index] = v.data;
+          if (entry.received < total) return;
+          pendingChunks.delete(v.requestId);
+          let assembled;
+          try {
+            assembled = JSON.parse(entry.parts.join(""));
+          } catch {
+            if (!contextReply) {
+              pendingId = null;
+              pendingAction = null;
+              lock(false);
+            } else {
+              contextId = null;
+            }
+            status("侧栏消息分片解析失败，请重试", true);
+            return;
+          }
+          if (assembled && assembled.op === "chunk") {
+            if (!contextReply) {
+              pendingId = null;
+              pendingAction = null;
+              lock(false);
+            } else {
+              contextId = null;
+            }
+            status("侧栏消息分片嵌套无效，请重试", true);
+            return;
+          }
+          handleHostMessage(assembled);
+          return;
+        }
         if (contextReply) contextId = null;
         const action = pendingAction;
         if (!contextReply) {
@@ -2901,7 +3045,18 @@
           if (changed && v.message) status(v.message);
         } else if (v.projectRoot !== projectRoot) return;
         if (contextReply) return;
-        if (v.op === "debug-saved") {
+        if (v.op === "token-updated") {
+          $("token-input").value = "";
+          tokenFlags = {
+            ...tokenFlags,
+            tokenSet: v.tokenSet,
+            privateTokenSet: v.privateTokenSet,
+          };
+          tokenHint();
+          clearServerProjects();
+          projectCaption();
+          if (v.message) status(v.message);
+        } else if (v.op === "debug-saved") {
           const e = result?.endpoints[activeEndpointIndex];
           const before = e && buildEndpointDefaults(e);
           config.module_urls = v.module_urls;
@@ -2937,6 +3092,10 @@
             renderProjects();
           }
         } else if (v.op === "notice") status(v.message);
+      }
+      openidea.onMessage((raw) => {
+        const v = typeof raw === "string" ? JSON.parse(raw) : raw;
+        handleHostMessage(v);
       });
       if (INITIAL && typeof INITIAL === "object") {
         if (INITIAL.focusOperationId) {

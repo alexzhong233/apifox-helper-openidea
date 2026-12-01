@@ -1589,3 +1589,155 @@ test("未解析外部类型显示确认后可同步，真实错误仍提示需�
   );
   p.dom.window.close();
 });
+
+test("超大扫描分片消息重组后完整渲染，且切换项目时清理未完成分片", () => {
+  const p = panel();
+  p.$("scan").click();
+  const req = p.rawSent.at(-1);
+  assert.equal(p.$("scan").disabled, true);
+
+  const full = JSON.stringify({
+    op: "scan",
+    clientId: req.clientId,
+    requestId: req.requestId,
+    projectRoot: "/project",
+    scannedAtMs: 1700000000000,
+    snapshotSaved: true,
+    export: treeExport(),
+  });
+  const mid = Math.floor(full.length / 2);
+
+  // 乱序到达且包含不匹配 requestId 的干扰分片
+  p.receive({
+    op: "chunk",
+    clientId: req.clientId,
+    requestId: req.requestId + 99,
+    projectRoot: "/project",
+    index: 0,
+    total: 1,
+    data: "{}",
+  });
+  p.receive({
+    op: "chunk",
+    clientId: req.clientId,
+    requestId: req.requestId,
+    projectRoot: "/project",
+    index: 1,
+    total: 2,
+    data: full.slice(mid),
+  });
+  assert.equal(p.$("scan").disabled, true);
+  assert.equal(p.$("count").textContent, "0 个接口");
+
+  p.receive({
+    op: "chunk",
+    clientId: req.clientId,
+    requestId: req.requestId,
+    projectRoot: "/project",
+    index: 0,
+    total: 2,
+    data: full.slice(0, mid),
+  });
+  assert.equal(p.$("scan").disabled, false);
+  assert.equal(p.$("count").textContent, "4 个接口");
+
+  // 收到一半切项目后，旧分片不会串入新项目
+  p.$("scan").click();
+  const req2 = p.rawSent.at(-1);
+  p.receive({
+    op: "chunk",
+    clientId: req2.clientId,
+    requestId: req2.requestId,
+    projectRoot: "/project",
+    index: 0,
+    total: 2,
+    data: full.slice(0, mid),
+  });
+  p.receive({
+    op: "config",
+    clientId: req2.clientId,
+    requestId: req2.requestId,
+    projectRoot: "/other",
+    config: {},
+    tokenSet: false,
+  });
+  assert.equal(p.$("count").textContent, "0 个接口");
+  p.dom.window.close();
+});
+
+test("侧栏直接保存与清除访问令牌，不污染配置脏状态与项目隔离", () => {
+  const p = panel();
+  p.$("settings-toggle").click();
+  p.reply({
+    op: "config",
+    projectRoot: "/project",
+    config: { title: "初始标题" },
+    tokenSet: false,
+    privateTokenSet: false,
+  });
+
+  assert.equal(p.$("clear-token").classList.contains("hidden"), true);
+  assert.match(p.$("token").textContent, /Settings → Plugins/);
+
+  // 未输入令牌直接点击保存应给出提示而不发送请求
+  const beforeCount = p.sent.length;
+  p.$("save-token").click();
+  assert.equal(p.sent.length, beforeCount);
+  assert.match(p.$("status").textContent, /请先输入访问令牌/);
+
+  // 先编辑未保存的表单字段，再保存令牌，不应丢失未保存输入或污染 configDirty
+  p.$("title").value = "未保存标题";
+  p.$("title").dispatchEvent(new p.window.Event("input"));
+  p.$("token-input").value = "  my-secret-token  ";
+  p.$("save-token").click();
+  assert.deepEqual(p.sent.at(-1), {
+    op: "save-token",
+    target: "public",
+    value: "my-secret-token",
+  });
+  p.reply({
+    op: "token-updated",
+    tokenSet: true,
+    privateTokenSet: false,
+    message: "Apifox Access Token 已保存到系统密钥库",
+  });
+  assert.equal(p.$("token-input").value, "");
+  assert.equal(p.$("clear-token").classList.contains("hidden"), false);
+  assert.equal(p.$("title").value, "未保存标题");
+  assert.match(p.$("token").textContent, /已保存在系统密钥库/);
+
+  // 填写私有化地址后自动切换为 private 令牌目标
+  p.$("private_api_url").value = "https://apifox.internal";
+  p.$("private_api_url").dispatchEvent(new p.window.Event("input"));
+  assert.equal(p.$("token-label").textContent, "私有化令牌");
+  assert.equal(p.$("clear-token").classList.contains("hidden"), true);
+  p.$("token-input").value = "priv-token";
+  p.$("save-token").click();
+  assert.deepEqual(p.sent.at(-1), {
+    op: "save-token",
+    target: "private",
+    value: "priv-token",
+  });
+  p.reply({
+    op: "token-updated",
+    tokenSet: true,
+    privateTokenSet: true,
+    message: "Apifox Private Access Token 已保存到系统密钥库",
+  });
+  assert.equal(p.$("clear-token").classList.contains("hidden"), false);
+
+  // 清除私有化令牌
+  p.$("clear-token").click();
+  assert.deepEqual(p.sent.at(-1), {
+    op: "delete-token",
+    target: "private",
+  });
+  p.reply({
+    op: "token-updated",
+    tokenSet: true,
+    privateTokenSet: false,
+    message: "Apifox Private Access Token 已从系统密钥库清除",
+  });
+  assert.equal(p.$("clear-token").classList.contains("hidden"), true);
+  p.dom.window.close();
+});

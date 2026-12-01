@@ -236,3 +236,116 @@ fn view_returns_picker_data_without_saving_and_project_names_roundtrip() {
     let legacy: Config = serde_json::from_str(r#"{"project_id":"123"}"#).unwrap();
     assert!(legacy.project_name.is_empty());
 }
+
+#[test]
+fn view_saves_and_deletes_tokens_without_exposing_or_persisting_plaintext() {
+    let h = MockHost::install().with_capabilities(&["storage", "project.read", "secrets"]);
+    h.declare_secret("apifox_token");
+    h.declare_secret("apifox_private_token");
+    let mut p = ApifoxHelper;
+
+    // 1. 保存公网令牌（含首尾空白自动 trim）
+    p.handle(
+        "apifox",
+        ViewEvent::Message(
+            json!({
+                "op": "save-token",
+                "target": "public",
+                "value": "  tok-public-123  ",
+                "projectRoot": "/project",
+                "clientId": "c1",
+                "requestId": 1
+            })
+            .to_string(),
+        ),
+        &h.invocation(),
+    )
+    .unwrap();
+    let msg_raw = h.view_messages().last().unwrap().1.clone();
+    assert!(!msg_raw.contains("tok-public-123"));
+    let msg: Value = serde_json::from_str(&msg_raw).unwrap();
+    assert_eq!(msg["op"], "token-updated");
+    assert_eq!(msg["tokenSet"], true);
+    assert_eq!(msg["privateTokenSet"], false);
+    assert!(host::secret_is_set("apifox_token"));
+    assert!(host::storage::keys("").unwrap().is_empty());
+
+    // 2. 保存私有化令牌
+    p.handle(
+        "apifox",
+        ViewEvent::Message(
+            json!({
+                "op": "save-token",
+                "target": "private",
+                "value": "tok-private-456",
+                "projectRoot": "/project",
+                "clientId": "c1",
+                "requestId": 2
+            })
+            .to_string(),
+        ),
+        &h.invocation(),
+    )
+    .unwrap();
+    let msg_raw = h.view_messages().last().unwrap().1.clone();
+    assert!(!msg_raw.contains("tok-private-456"));
+    let msg: Value = serde_json::from_str(&msg_raw).unwrap();
+    assert_eq!(msg["tokenSet"], true);
+    assert_eq!(msg["privateTokenSet"], true);
+
+    // 3. 清除公网令牌
+    p.handle(
+        "apifox",
+        ViewEvent::Message(
+            json!({
+                "op": "delete-token",
+                "target": "public",
+                "projectRoot": "/project",
+                "clientId": "c1",
+                "requestId": 3
+            })
+            .to_string(),
+        ),
+        &h.invocation(),
+    )
+    .unwrap();
+    let msg: Value = serde_json::from_str(&h.view_messages().last().unwrap().1).unwrap();
+    assert_eq!(msg["op"], "token-updated");
+    assert_eq!(msg["tokenSet"], false);
+    assert_eq!(msg["privateTokenSet"], true);
+    assert!(!host::secret_is_set("apifox_token"));
+
+    // 4. 非法输入校验
+    for invalid in [
+        json!({"op":"save-token","target":"public","value":"   ","projectRoot":"/project"}),
+        json!({"op":"save-token","target":"public","value":"bad\nline","projectRoot":"/project"}),
+        json!({"op":"save-token","target":"other","value":"abc","projectRoot":"/project"}),
+    ] {
+        p.handle(
+            "apifox",
+            ViewEvent::Message(invalid.to_string()),
+            &h.invocation(),
+        )
+        .unwrap();
+        let err: Value = serde_json::from_str(&h.view_messages().last().unwrap().1).unwrap();
+        assert_eq!(err["op"], "error", "{err}");
+    }
+
+    // 5. 缺少 secrets 权限时给出可操作指引
+    let denied = MockHost::install().with_capabilities(&["storage", "project.read"]);
+    p.handle(
+        "apifox",
+        ViewEvent::Message(
+            json!({"op":"save-token","target":"public","value":"abc","projectRoot":"/project"})
+                .to_string(),
+        ),
+        &denied.invocation(),
+    )
+    .unwrap();
+    let err: Value = serde_json::from_str(&denied.view_messages().last().unwrap().1).unwrap();
+    assert_eq!(err["op"], "error");
+    let text = err["message"].as_str().unwrap();
+    assert!(text.contains("Settings"), "{text}");
+    assert!(text.contains("Secrets"), "{text}");
+    assert!(text.contains("apifox_token"), "{text}");
+}

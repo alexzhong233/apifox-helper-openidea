@@ -582,10 +582,13 @@ fn default_panel_scan_is_project_wide_and_uses_application_config() {
     assert_eq!(r["export"]["endpoints"].as_array().unwrap().len(), 3);
     assert_eq!(r["export"]["warnings"], json!([]));
     assert!(
-        r["export"]["document"]["paths"]
-            .get("/resource/sse/close")
-            .is_some()
+        r["export"]["endpoints"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|ep| ep["path"] == "/resource/sse/close")
     );
+    assert_eq!(r["export"]["document"]["paths"], json!({}));
 }
 #[test]
 fn project_config_survives_new_plugin_instances_and_is_scoped_by_local_root() {
@@ -1165,4 +1168,111 @@ fn views_render_uses_lightweight_snapshot_exists_without_deserializing() {
         panic!("expected html body");
     };
     assert!(html.contains("\"snapshotAvailable\":true"));
+}
+
+#[test]
+fn encode_view_messages_splits_oversized_payloads_at_utf8_boundaries() {
+    use apifox_helper_openidea::plugin::{MAX_VIEW_MESSAGE_BYTES, encode_view_messages};
+
+    let small = json!({
+        "op": "notice",
+        "clientId": "c1",
+        "requestId": 1,
+        "projectRoot": "/project",
+        "message": "ok"
+    });
+    let small_frames = encode_view_messages(small.clone(), MAX_VIEW_MESSAGE_BYTES, 1024);
+    assert_eq!(small_frames.len(), 1);
+    assert_eq!(
+        serde_json::from_str::<Value>(&small_frames[0]).unwrap(),
+        small
+    );
+
+    // 构造包含多字节中文、引号与反斜杠的大负载，用较小的单帧阈值触发分片
+    let unit = "中文\"引号\\反斜杠\n";
+    let large = json!({
+        "op": "scan",
+        "clientId": "c2",
+        "requestId": 42,
+        "projectRoot": "/project",
+        "payload": unit.repeat(200)
+    });
+    let frames = encode_view_messages(large.clone(), 512, 256);
+    assert!(frames.len() > 1);
+    let mut joined = String::new();
+    for (i, frame) in frames.iter().enumerate() {
+        assert!(frame.len() < 8_388_608);
+        let v: Value = serde_json::from_str(frame).unwrap();
+        assert_eq!(v["op"], "chunk");
+        assert_eq!(v["clientId"], "c2");
+        assert_eq!(v["requestId"], 42);
+        assert_eq!(v["projectRoot"], "/project");
+        assert_eq!(v["index"], i);
+        assert_eq!(v["total"], frames.len());
+        joined.push_str(v["data"].as_str().unwrap());
+    }
+    assert_eq!(serde_json::from_str::<Value>(&joined).unwrap(), large);
+}
+
+#[test]
+fn large_scan_is_chunked_below_host_limit_when_exceeding_view_message_threshold() {
+    use apifox_helper_openidea::plugin::MAX_VIEW_MESSAGE_BYTES;
+    use openidea_plugin::views::{ViewEvent, Views};
+
+    let h = MockHost::install().with_capabilities(&["project.read", "storage"]);
+    // 生成足够多带长注释的接口，使序列化后的 scan 消息超过 MAX_VIEW_MESSAGE_BYTES (4 MiB)
+    let big_doc = "说明".repeat(3000);
+    for idx in 0..550 {
+        h.add_file(
+            &format!("src/C{idx}Controller.java"),
+            &format!(
+                "package demo;\nimport org.springframework.web.bind.annotation.*;\n@RestController\npublic class C{idx}Controller {{\n    /** {big_doc} */\n    @GetMapping(\"/api/v1/items/{idx}\")\n    public String get{idx}() {{ return \"\"; }}\n}}\n"
+            ),
+        );
+    }
+
+    ApifoxHelper
+        .handle(
+            "apifox",
+            ViewEvent::Message(
+                json!({
+                    "op": "scan",
+                    "scope": "project",
+                    "projectRoot": "/project",
+                    "clientId": "big-scan",
+                    "requestId": 9
+                })
+                .to_string(),
+            ),
+            &h.invocation(),
+        )
+        .unwrap();
+
+    let messages = h.view_messages();
+    assert!(
+        messages.len() > 1,
+        "expected chunked view messages, got {}",
+        messages.len()
+    );
+    let mut joined = String::new();
+    for (i, (_, raw)) in messages.iter().enumerate() {
+        assert!(
+            raw.len() < 8_388_608,
+            "frame {i} exceeded 8 MiB: {}",
+            raw.len()
+        );
+        assert!(raw.len() <= MAX_VIEW_MESSAGE_BYTES);
+        let frame: Value = serde_json::from_str(raw).unwrap();
+        assert_eq!(frame["op"], "chunk");
+        assert_eq!(frame["index"], i);
+        assert_eq!(frame["total"], messages.len());
+        joined.push_str(frame["data"].as_str().unwrap());
+    }
+    let assembled: Value = serde_json::from_str(&joined).unwrap();
+    assert_eq!(assembled["op"], "scan");
+    assert_eq!(
+        assembled["export"]["endpoints"].as_array().unwrap().len(),
+        550
+    );
+    assert_eq!(assembled["export"]["document"]["paths"], json!({}));
 }

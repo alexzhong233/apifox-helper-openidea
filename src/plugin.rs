@@ -19,6 +19,9 @@ const FILE_LIMIT: u32 = 10_000;
 const MAX_SOURCE_BYTES: usize = 64 * 1024 * 1024;
 const MAX_ENDPOINT_PARSE_FILES: usize = 1_500;
 const MAX_ENDPOINT_EXTRA_FILES: usize = 64;
+pub const MAX_VIEW_MESSAGE_BYTES: usize = 4 * 1024 * 1024;
+const VIEW_CHUNK_ENCODED_BYTES: usize = 2 * 1024 * 1024;
+const MAX_TOKEN_BYTES: usize = 4096;
 
 thread_local! {
     static PENDING_FOCUS: RefCell<Option<(String, String, Option<String>)>> = const { RefCell::new(None) };
@@ -631,7 +634,7 @@ fn configure(ctx: &Invocation) -> Result<Option<String>, Error> {
             NotificationLevel::Info,
             "Apifox Helper",
             &format!(
-                "项目配置已保存。请在插件 Secrets 中设置 {}。",
+                "项目配置已保存。请在侧栏「Apifox 设置」保存令牌，或在 Settings → Plugins → Apifox Helper for OpenIDEA → Secrets 中设置 {}。",
                 c.token_name()
             ),
         );
@@ -762,8 +765,85 @@ fn send_debug(v: &Value) -> Result<Value, Error> {
         "durationMs": duration_ms
     }))
 }
+fn json_escaped_len(ch: char) -> usize {
+    match ch {
+        '"' | '\\' | '\x08' | '\x0c' | '\n' | '\r' | '\t' => 2,
+        c if (c as u32) < 0x20 => 6,
+        c => c.len_utf8(),
+    }
+}
+
+pub fn encode_view_messages(
+    value: Value,
+    max_message_bytes: usize,
+    max_chunk_encoded_bytes: usize,
+) -> Vec<String> {
+    let serialized = value.to_string();
+    if serialized.len() <= max_message_bytes {
+        return vec![serialized];
+    }
+    let chunk_limit = max_chunk_encoded_bytes.max(16);
+    let mut slices = Vec::new();
+    let mut start = 0;
+    while start < serialized.len() {
+        let rest = &serialized[start..];
+        let mut encoded = 0usize;
+        let mut end_rel = 0usize;
+        for (idx, ch) in rest.char_indices() {
+            let char_len = json_escaped_len(ch);
+            if idx > 0 && encoded + char_len > chunk_limit {
+                break;
+            }
+            encoded += char_len;
+            end_rel = idx + ch.len_utf8();
+        }
+        if end_rel == 0 {
+            end_rel = rest.len();
+        }
+        slices.push(&rest[..end_rel]);
+        start += end_rel;
+    }
+    let total = slices.len();
+    slices
+        .into_iter()
+        .enumerate()
+        .map(|(index, data)| {
+            json!({
+                "op": "chunk",
+                "clientId": value["clientId"],
+                "requestId": value["requestId"],
+                "projectRoot": value["projectRoot"],
+                "index": index,
+                "total": total,
+                "data": data,
+            })
+            .to_string()
+        })
+        .collect()
+}
+
+fn secret_target(target: Option<&str>) -> Result<(&'static str, &'static str), Error> {
+    match target {
+        Some("public") => Ok(("apifox_token", "Apifox Access Token")),
+        Some("private") => Ok(("apifox_private_token", "Apifox Private Access Token")),
+        _ => Err(Error::Invalid("未知的令牌类型".into())),
+    }
+}
+
+fn map_secret_error(name: &str, err: Error) -> Error {
+    match err {
+        Error::Denied(_) => Error::Failed(format!(
+            "未获得 secrets 权限。请在 OpenIDEA 的 Settings → Plugins → Apifox Helper for OpenIDEA 中允许 secrets 权限，或直接在该页面的 Secrets 中配置 {name}"
+        )),
+        other => other,
+    }
+}
+
 fn post(value: Value) -> Result<(), Error> {
-    host::post_view_message(VIEW, &value.to_string())
+    for frame in encode_view_messages(value, MAX_VIEW_MESSAGE_BYTES, VIEW_CHUNK_ENCODED_BYTES) {
+        host::post_view_message(VIEW, &frame)?;
+    }
+    Ok(())
 }
 fn cursor_endpoint_id(ctx: &Invocation) -> Option<(String, String)> {
     let proj = ctx.project()?;
@@ -1044,6 +1124,35 @@ impl Views for ApifoxHelper {
                         state["message"] = json!("配置已保存");
                         state["saved"] = json!(true);
                         Ok(state)
+                    }
+                    "save-token" => {
+                        let (secret_name, label) = secret_target(v["target"].as_str())?;
+                        let raw = v["value"].as_str().unwrap_or("").trim();
+                        if raw.is_empty() {
+                            return Err(Error::Invalid("请先输入访问令牌".into()));
+                        }
+                        if raw.contains(['\r', '\n']) || raw.len() > MAX_TOKEN_BYTES {
+                            return Err(Error::Invalid("访问令牌格式无效".into()));
+                        }
+                        host::secret_set(secret_name, raw)
+                            .map_err(|e| map_secret_error(secret_name, e))?;
+                        Ok(json!({
+                            "op": "token-updated",
+                            "tokenSet": host::secret_is_set("apifox_token"),
+                            "privateTokenSet": host::secret_is_set("apifox_private_token"),
+                            "message": format!("{label} 已保存到系统密钥库"),
+                        }))
+                    }
+                    "delete-token" => {
+                        let (secret_name, label) = secret_target(v["target"].as_str())?;
+                        host::secret_delete(secret_name)
+                            .map_err(|e| map_secret_error(secret_name, e))?;
+                        Ok(json!({
+                            "op": "token-updated",
+                            "tokenSet": host::secret_is_set("apifox_token"),
+                            "privateTokenSet": host::secret_is_set("apifox_private_token"),
+                            "message": format!("{label} 已从系统密钥库清除"),
+                        }))
                     }
                     "save-debug" => {
                         let mut config = load_config(ctx)?;
