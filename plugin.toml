@@ -1,11 +1,11 @@
 id = "jhzhang.apifox-helper"
 name = "Apifox Helper for OpenIDEA"
-version = "0.1.21"
+version = "0.1.22"
 description = "从 Java/Kotlin Spring、JAX-RS 源码生成 OpenAPI，预览嵌套响应模型，同步到 Apifox 并调试 HTTP 接口。"
 authors = ["jhzhang"]
 license = "Apache-2.0"
 homepage = "https://github.com/jhzhang09/apifox-helper-openidea"
-change-notes = "大项目同步与导出保持单个后台任务贯穿扫描、确认与上传全流程并补齐 POM/Gradle 进度续期，取消或超时按阶段输出明确中文提示；当侧栏调用宿主原生确认弹窗不可用时自动降级为侧栏居中模态确认弹窗（绑定项目且一次性消费），修复未弹出确认框直接报 cancelled 的问题。"
+change-notes = "修复等待原生确认弹窗期间取消后台任务仍降级弹出侧栏二次确认的问题：原生确认返回后优先检查 task.is_cancelled()，任务已取消即刻终止操作，仅在原任务仍有效时保留侧栏居中模态确认降级。"
 icon = "icon.svg"
 categories = ["tools", "frameworks"]
 engines.openidea = "^1.9"

@@ -95,13 +95,131 @@ fn take_pending_confirm(project_root: &str, id: &str) -> Option<PendingConfirmKi
     })
 }
 
-fn confirm_or_defer(result: Result<bool, Error>) -> Result<ConfirmOutcome, Error> {
+fn confirm_or_defer(
+    result: Result<bool, Error>,
+    task: Option<&host::Task>,
+) -> Result<ConfirmOutcome, Error> {
+    if task.is_some_and(|t| t.is_cancelled()) {
+        return Err(Error::Cancelled);
+    }
     match result {
         Ok(true) => Ok(ConfirmOutcome::Confirmed),
         Ok(false) => Ok(ConfirmOutcome::Declined),
         Err(Error::Cancelled | Error::Invalid(_)) => Ok(ConfirmOutcome::Deferred),
         Err(other) => Err(other),
     }
+}
+
+fn finish_panel_upload(
+    root: &str,
+    config: Config,
+    document: Value,
+    confirm_body: String,
+    task: &host::Task,
+    stage: &mut &'static str,
+    confirm_fn: impl FnOnce(&str, &str) -> Result<bool, Error>,
+) -> Result<Value, Error> {
+    if task.is_cancelled() {
+        return Err(cancelled_error(stage, Error::Cancelled));
+    }
+    *stage = "等待同步确认弹窗";
+    task.report(0, None, Some("等待确认同步..."));
+    let confirm_result = confirm_fn("同步到 Apifox", &confirm_body);
+    match confirm_or_defer(confirm_result, Some(task)).map_err(|e| cancelled_error(stage, e))? {
+        ConfirmOutcome::Confirmed => {
+            if task.is_cancelled() {
+                return Err(cancelled_error(stage, Error::Cancelled));
+            }
+            *stage = "上传 OpenAPI 到 Apifox";
+            task.report(0, None, Some("正在上传到 Apifox..."));
+            let summary =
+                apifox::upload(&config, &document).map_err(|e| cancelled_error(stage, e))?;
+            Ok(json!({
+                "op": "notice",
+                "message": format!("同步完成：{summary}")
+            }))
+        }
+        ConfirmOutcome::Declined => Ok(json!({"op": "notice", "message": "已取消同步"})),
+        ConfirmOutcome::Deferred => {
+            let confirm_id = store_pending_confirm(
+                root.to_owned(),
+                PendingConfirmKind::Upload {
+                    config: Box::new(config),
+                    document,
+                },
+            );
+            Ok(json!({
+                "op": "confirm-action",
+                "confirmId": confirm_id,
+                "action": "upload",
+                "title": "同步到 Apifox",
+                "body": confirm_body,
+                "okLabel": "确认同步",
+            }))
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn finish_panel_export(
+    ctx: &Invocation,
+    root: &str,
+    export: Export,
+    format: crate::export::Format,
+    task: &host::Task,
+    stage: &mut &'static str,
+    confirm_fn: impl FnOnce(&str, &str) -> Result<bool, Error>,
+) -> Result<Value, Error> {
+    let p = project(ctx)?;
+    let path = format.path();
+    if p.exists(path)? {
+        if task.is_cancelled() {
+            return Err(cancelled_error(stage, Error::Cancelled));
+        }
+        *stage = "等待覆盖确认弹窗";
+        task.report(0, None, Some("等待确认覆盖文件..."));
+        let body = format!("将覆盖项目中的 {path}，是否继续？");
+        let confirm_result = confirm_fn("覆盖 OpenAPI 文件", &body);
+        match confirm_or_defer(confirm_result, Some(task)).map_err(|e| cancelled_error(stage, e))? {
+            ConfirmOutcome::Confirmed => (),
+            ConfirmOutcome::Declined => {
+                return Err(Error::Failed("已取消覆盖导出文件".into()));
+            }
+            ConfirmOutcome::Deferred => {
+                let confirm_id = store_pending_confirm(
+                    root.to_owned(),
+                    PendingConfirmKind::Export {
+                        format,
+                        document: export.document,
+                        endpoint_count: export.endpoints.len(),
+                        warning_count: export.warnings.len(),
+                        notice_count: export.notices.len(),
+                    },
+                );
+                return Ok(json!({
+                    "op": "confirm-action",
+                    "confirmId": confirm_id,
+                    "action": "export",
+                    "title": "覆盖 OpenAPI 文件",
+                    "body": body,
+                    "okLabel": "确认覆盖",
+                }));
+            }
+        }
+    }
+    *stage = "写入 OpenAPI 文件";
+    task.report(0, None, Some("正在写入 OpenAPI 文件..."));
+    p.write_file(path, &format.render(&export.document)?)
+        .map_err(|e| cancelled_error(stage, e))?;
+    Ok(json!({
+        "op": "notice",
+        "message": format!(
+            "已导出 {} 个接口到 {path}；{} 条错误，{} 条结构提示",
+            export.endpoints.len(),
+            export.warnings.len(),
+            export.notices.len()
+        )
+    }))
 }
 
 #[derive(Default)]
@@ -1424,102 +1542,28 @@ impl Views for ApifoxHelper {
                         if is_upload {
                             stage = "校验解析结果";
                             let (config, confirm_body) = prepare_upload_confirmation(ctx, &export)?;
-                            if task.is_cancelled() {
-                                return Err(cancelled_error(stage, Error::Cancelled));
-                            }
-                            stage = "等待同步确认弹窗";
-                            task.report(0, None, Some("等待确认同步..."));
-                            match confirm_or_defer(host::confirm("同步到 Apifox", &confirm_body))?
-                            {
-                                ConfirmOutcome::Confirmed => {
-                                    if task.is_cancelled() {
-                                        return Err(cancelled_error(stage, Error::Cancelled));
-                                    }
-                                    stage = "上传 OpenAPI 到 Apifox";
-                                    task.report(0, None, Some("正在上传到 Apifox..."));
-                                    let summary = apifox::upload(&config, &export.document)
-                                        .map_err(|e| cancelled_error(stage, e))?;
-                                    Ok(json!({
-                                        "op": "notice",
-                                        "message": format!("同步完成：{summary}")
-                                    }))
-                                }
-                                ConfirmOutcome::Declined => {
-                                    Ok(json!({"op": "notice", "message": "已取消同步"}))
-                                }
-                                ConfirmOutcome::Deferred => {
-                                    let confirm_id = store_pending_confirm(
-                                        root.clone().unwrap_or_default(),
-                                        PendingConfirmKind::Upload {
-                                            config: Box::new(config),
-                                            document: export.document,
-                                        },
-                                    );
-                                    Ok(json!({
-                                        "op": "confirm-action",
-                                        "confirmId": confirm_id,
-                                        "action": "upload",
-                                        "title": "同步到 Apifox",
-                                        "body": confirm_body,
-                                        "okLabel": "确认同步",
-                                    }))
-                                }
-                            }
+                            finish_panel_upload(
+                                root.as_deref().unwrap_or_default(),
+                                config,
+                                export.document,
+                                confirm_body,
+                                &task,
+                                &mut stage,
+                                host::confirm,
+                            )
                         } else {
                             let format = crate::export::Format::parse(
                                 v["format"].as_str().unwrap_or("json"),
                             )?;
-                            let p = project(ctx)?;
-                            let path = format.path();
-                            if p.exists(path)? {
-                                if task.is_cancelled() {
-                                    return Err(cancelled_error(stage, Error::Cancelled));
-                                }
-                                stage = "等待覆盖确认弹窗";
-                                task.report(0, None, Some("等待确认覆盖文件..."));
-                                let body = format!("将覆盖项目中的 {path}，是否继续？");
-                                match confirm_or_defer(host::confirm("覆盖 OpenAPI 文件", &body))
-                                    .map_err(|e| cancelled_error(stage, e))?
-                                {
-                                    ConfirmOutcome::Confirmed => (),
-                                    ConfirmOutcome::Declined => {
-                                        return Err(Error::Failed("已取消覆盖导出文件".into()));
-                                    }
-                                    ConfirmOutcome::Deferred => {
-                                        let confirm_id = store_pending_confirm(
-                                            root.clone().unwrap_or_default(),
-                                            PendingConfirmKind::Export {
-                                                format,
-                                                document: export.document,
-                                                endpoint_count: export.endpoints.len(),
-                                                warning_count: export.warnings.len(),
-                                                notice_count: export.notices.len(),
-                                            },
-                                        );
-                                        return Ok(json!({
-                                            "op": "confirm-action",
-                                            "confirmId": confirm_id,
-                                            "action": "export",
-                                            "title": "覆盖 OpenAPI 文件",
-                                            "body": body,
-                                            "okLabel": "确认覆盖",
-                                        }));
-                                    }
-                                }
-                            }
-                            stage = "写入 OpenAPI 文件";
-                            task.report(0, None, Some("正在写入 OpenAPI 文件..."));
-                            p.write_file(path, &format.render(&export.document)?)
-                                .map_err(|e| cancelled_error(stage, e))?;
-                            Ok(json!({
-                                "op": "notice",
-                                "message": format!(
-                                    "已导出 {} 个接口到 {path}；{} 条错误，{} 条结构提示",
-                                    export.endpoints.len(),
-                                    export.warnings.len(),
-                                    export.notices.len()
-                                )
-                            }))
+                            finish_panel_export(
+                                ctx,
+                                root.as_deref().unwrap_or_default(),
+                                export,
+                                format,
+                                &task,
+                                &mut stage,
+                                host::confirm,
+                            )
                         }
                     }
                     "debug" => {
@@ -1529,7 +1573,8 @@ impl Views for ApifoxHelper {
                                 "{} {} 可能修改目标服务数据。是否发送？",
                                 req.method, req.url
                             );
-                            match confirm_or_defer(host::confirm("发送调试请求", &body))? {
+                            match confirm_or_defer(host::confirm("发送调试请求", &body), None)?
+                            {
                                 ConfirmOutcome::Confirmed => (),
                                 ConfirmOutcome::Declined => {
                                     return Err(Error::Failed("已取消发送调试请求".into()));
@@ -1884,26 +1929,158 @@ mod tests {
 
     #[test]
     fn confirm_or_defer_maps_outcomes() {
+        let h = openidea_plugin::mock::MockHost::install();
+        let task = host::begin_task("confirm-test", true);
+
         assert!(matches!(
-            confirm_or_defer(Ok(true)),
+            confirm_or_defer(Ok(true), None),
             Ok(ConfirmOutcome::Confirmed)
         ));
         assert!(matches!(
-            confirm_or_defer(Ok(false)),
+            confirm_or_defer(Ok(false), Some(&task)),
             Ok(ConfirmOutcome::Declined)
         ));
         assert!(matches!(
-            confirm_or_defer(Err(Error::Cancelled)),
+            confirm_or_defer(Err(Error::Cancelled), Some(&task)),
             Ok(ConfirmOutcome::Deferred)
         ));
         assert!(matches!(
-            confirm_or_defer(Err(Error::Invalid("no dialog".into()))),
+            confirm_or_defer(Err(Error::Invalid("no dialog".into())), Some(&task)),
             Ok(ConfirmOutcome::Deferred)
         ));
         assert!(matches!(
-            confirm_or_defer(Err(Error::Denied("ui".into()))),
+            confirm_or_defer(Err(Error::Denied("ui".into())), Some(&task)),
             Err(Error::Denied(_))
         ));
+
+        h.cancel_tasks();
+        assert!(matches!(
+            confirm_or_defer(Err(Error::Cancelled), Some(&task)),
+            Err(Error::Cancelled)
+        ));
+        assert!(matches!(
+            confirm_or_defer(Ok(true), Some(&task)),
+            Err(Error::Cancelled)
+        ));
+    }
+
+    #[test]
+    fn upload_task_cancelled_during_native_confirm_stops_without_deferring() {
+        let h = openidea_plugin::mock::MockHost::install().with_capabilities(&[
+            "project.read",
+            "storage",
+            "secrets",
+            "net:api.apifox.com",
+        ]);
+        h.set_secret("apifox_token", "test-token-only");
+        clear_pending_confirm();
+
+        let config = Config {
+            project_id: "123".into(),
+            ..Default::default()
+        };
+        let doc = json!({"openapi": "3.0.3", "paths": {}});
+
+        // 任务未取消且原生确认返回 Cancelled 时，应降级为侧栏二次确认
+        let active_task = host::begin_task("同步到 Apifox", true);
+        let mut stage = "发现项目源码";
+        let deferred = finish_panel_upload(
+            "/project",
+            config.clone(),
+            doc.clone(),
+            "确认同步？".into(),
+            &active_task,
+            &mut stage,
+            |_, _| Err(Error::Cancelled),
+        )
+        .unwrap();
+        assert_eq!(deferred["op"], "confirm-action");
+        let cid = deferred["confirmId"].as_str().unwrap().to_owned();
+        assert!(take_pending_confirm("/project", &cid).is_some());
+
+        // 等待原生确认期间取消后台任务时，应直接终止操作，不再弹出侧栏确认
+        clear_pending_confirm();
+        let cancelled_task = host::begin_task("同步到 Apifox", true);
+        stage = "发现项目源码";
+        let err = finish_panel_upload(
+            "/project",
+            config,
+            doc,
+            "确认同步？".into(),
+            &cancelled_task,
+            &mut stage,
+            |_, _| {
+                h.cancel_tasks();
+                Err(Error::Cancelled)
+            },
+        )
+        .unwrap_err();
+        let msg = err.to_string();
+        assert!(msg.contains("等待同步确认弹窗"), "unexpected error: {msg}");
+        assert!(PENDING_CONFIRM.with(|slot| slot.borrow().is_none()));
+        assert!(h.requests().is_empty());
+    }
+
+    #[test]
+    fn export_overwrite_task_cancelled_during_native_confirm_stops_without_deferring() {
+        let h = openidea_plugin::mock::MockHost::install()
+            .with_capabilities(&["project.read", "project.write"]);
+        h.add_file("apifox-openapi.json", "ORIGINAL");
+        clear_pending_confirm();
+
+        let export = Export {
+            detected_url: String::new(),
+            document: json!({"openapi": "3.0.3", "paths": {}}),
+            endpoints: Vec::new(),
+            warnings: Vec::new(),
+            notices: Vec::new(),
+        };
+
+        // 任务未取消且原生确认返回 Cancelled 时，应降级为侧栏二次确认
+        let active_task = host::begin_task("导出 OpenAPI 文档", true);
+        let mut stage = "发现项目源码";
+        let deferred = finish_panel_export(
+            &h.invocation(),
+            "/project",
+            export.clone(),
+            crate::export::Format::Json,
+            &active_task,
+            &mut stage,
+            |_, _| Err(Error::Cancelled),
+        )
+        .unwrap();
+        assert_eq!(deferred["op"], "confirm-action");
+        let cid = deferred["confirmId"].as_str().unwrap().to_owned();
+        assert!(take_pending_confirm("/project", &cid).is_some());
+
+        // 等待原生确认期间取消后台任务时，应直接终止操作且不覆盖原文件
+        clear_pending_confirm();
+        let cancelled_task = host::begin_task("导出 OpenAPI 文档", true);
+        stage = "发现项目源码";
+        let err = finish_panel_export(
+            &h.invocation(),
+            "/project",
+            export,
+            crate::export::Format::Json,
+            &cancelled_task,
+            &mut stage,
+            |_, _| {
+                h.cancel_tasks();
+                Err(Error::Cancelled)
+            },
+        )
+        .unwrap_err();
+        let msg = err.to_string();
+        assert!(msg.contains("等待覆盖确认弹窗"), "unexpected error: {msg}");
+        assert!(PENDING_CONFIRM.with(|slot| slot.borrow().is_none()));
+        assert_eq!(
+            h.invocation()
+                .project()
+                .unwrap()
+                .read_file("apifox-openapi.json")
+                .unwrap(),
+            "ORIGINAL"
+        );
     }
 
     #[test]
