@@ -122,6 +122,99 @@
         color: var(--ok);
         font-weight: 600;
       }
+      .confirm-box {
+        position: fixed;
+        inset: 0;
+        z-index: 40;
+        display: grid;
+        place-items: center;
+        padding: 16px;
+        background: rgba(15, 23, 42, 0.45);
+        backdrop-filter: blur(2px);
+      }
+      .confirm-dialog {
+        width: 100%;
+        max-width: 340px;
+        max-height: 85vh;
+        overflow: auto;
+        background: var(--surface);
+        color: var(--ink);
+        border: 1px solid var(--line);
+        border-top: 3px solid var(--accent);
+        border-radius: 8px;
+        box-shadow: 0 14px 36px rgba(15, 23, 42, 0.28);
+        padding: 14px 16px;
+        animation: confirm-pop 140ms ease-out;
+      }
+      @keyframes confirm-pop {
+        from {
+          opacity: 0;
+          transform: translateY(-4px) scale(0.98);
+        }
+        to {
+          opacity: 1;
+          transform: none;
+        }
+      }
+      @media (prefers-reduced-motion: reduce) {
+        .confirm-dialog {
+          animation: none;
+        }
+      }
+      .confirm-head {
+        display: flex;
+        align-items: center;
+        gap: 8px;
+        margin-bottom: 10px;
+      }
+      .confirm-badge {
+        width: 20px;
+        height: 20px;
+        flex: none;
+        display: grid;
+        place-items: center;
+        border-radius: 999px;
+        background: var(--accent);
+        color: #fff;
+        font-weight: 700;
+        font-size: 12px;
+      }
+      .confirm-title {
+        font-size: 14px;
+        font-weight: 650;
+        color: var(--ink);
+      }
+      .confirm-body {
+        margin: 0 0 14px;
+        padding: 10px 12px;
+        background: var(--base);
+        border: 1px solid var(--line);
+        border-radius: 6px;
+        color: var(--ink);
+        font-size: 12px;
+        line-height: 1.65;
+        white-space: pre-wrap;
+        overflow-wrap: anywhere;
+      }
+      .confirm-actions {
+        display: flex;
+        gap: 8px;
+        justify-content: flex-end;
+      }
+      #confirm-ok.primary {
+        padding: 7px 16px;
+        font-weight: 600;
+        background: #cf3656;
+        border-color: #cf3656;
+        color: #fff;
+      }
+      #confirm-ok.primary:hover {
+        background: #b82d4a;
+        border-color: #b82d4a;
+      }
+      #confirm-cancel {
+        padding: 7px 14px;
+      }
       .list {
         overflow-y: auto;
         overflow-x: hidden;
@@ -865,6 +958,30 @@
     <div id="status" class="status" role="status">
       点击扫描接口，读取整个项目的业务源码（排除测试源码）。
     </div>
+    <div
+      id="confirm-box"
+      class="confirm-box hidden"
+      role="alertdialog"
+      aria-modal="true"
+      aria-labelledby="confirm-title"
+      aria-describedby="confirm-body"
+    >
+      <div class="confirm-dialog">
+        <div class="confirm-head">
+          <span class="confirm-badge" aria-hidden="true">!</span>
+          <div id="confirm-title" class="confirm-title"></div>
+        </div>
+        <p id="confirm-body" class="confirm-body"></p>
+        <div class="confirm-actions">
+          <button id="confirm-cancel" type="button" class="secondary">
+            取消
+          </button>
+          <button id="confirm-ok" type="button" class="primary">
+            确认继续
+          </button>
+        </div>
+      </div>
+    </div>
     <details id="diagnostics" class="diagnostics hidden">
       <summary id="diagnostic-summary"></summary>
       <ul id="diagnostic-list" class="diagnostic-list"></ul>
@@ -1035,6 +1152,8 @@
         projectListMessage = "",
         pickerActive = -1,
         pendingAction = null,
+        pendingConfirm = null,
+        lastConfirmedAction = null,
         configDirty = false,
         result = null,
         scannedAtMs = null,
@@ -1061,6 +1180,31 @@
         $("status").textContent = s;
         $("status").classList.toggle("error", error);
         $("status").classList.toggle("success", success && !error);
+      }
+      function clearConfirm() {
+        pendingConfirm = null;
+        $("confirm-box").classList.add("hidden");
+        $("confirm-title").textContent = "";
+        $("confirm-body").textContent = "";
+      }
+      function showConfirm(v) {
+        pendingConfirm = {
+          id: v.confirmId,
+          action: v.action || "upload",
+        };
+        $("confirm-title").textContent = v.title || "请确认操作";
+        $("confirm-body").textContent = v.body || "";
+        $("confirm-ok").textContent = v.okLabel || "确认继续";
+        $("confirm-box").classList.remove("hidden");
+        status(
+          pendingConfirm.action === "upload"
+            ? "等待确认同步…"
+            : pendingConfirm.action === "export"
+              ? "等待确认覆盖…"
+              : "等待确认发送…",
+        );
+        revealStatus();
+        $("confirm-ok").focus();
       }
       function revealStatus() {
         $("status").scrollIntoView?.({ block: "nearest" });
@@ -1231,12 +1375,18 @@
           "locate-current",
           "reset-debug",
           "generate-debug",
+          "confirm-ok",
+          "confirm-cancel",
         ])
           $(id).disabled = value || projectRoot === null;
       }
       function send(v) {
         if (busy) return;
         if (v.op !== "list-projects") closeProjectPicker();
+        if (v.op !== "confirm-action") {
+          clearConfirm();
+          lastConfirmedAction = null;
+        }
         // 同步/导出耗时且含确认弹窗：先给出进行中反馈，结果回来再滚动到状态条，
         // 避免用户在详情区看不到任何动静而重复点击。
         if (v.op === "upload" || v.op === "export") {
@@ -1314,6 +1464,8 @@
         pendingChunks.clear();
         pendingId = null;
         pendingAction = null;
+        lastConfirmedAction = null;
+        clearConfirm();
         lock(false);
         $("token-input").value = "";
         closeMenu(false);
@@ -3114,20 +3266,61 @@
             `请求完成，HTTP ${v.response.status}${typeof v.response.durationMs === "number" ? `（${v.response.durationMs} ms）` : ""}`,
             v.response.status >= 400,
           );
+        } else if (v.op === "confirm-action") {
+          showConfirm(v);
         } else if (v.op === "error") {
+          const effectiveAction =
+            action === "confirm-action" ? lastConfirmedAction : action;
           status(v.message, true);
-          if (action === "upload" || action === "export") revealStatus();
+          if (effectiveAction === "upload" || effectiveAction === "export")
+            revealStatus();
           if (action === "list-projects") {
             projectListMessage = v.message;
             renderProjects();
           }
         } else if (v.op === "notice") {
-          const settled = action === "upload" || action === "export";
+          const effectiveAction =
+            action === "confirm-action" ? lastConfirmedAction : action;
+          const settled =
+            effectiveAction === "upload" || effectiveAction === "export";
           // 取消同步也走 notice：不当成功样式，仅普通提示。
           status(v.message, false, settled && v.message !== "已取消同步");
           if (settled) revealStatus();
         }
       }
+      $("confirm-ok").onclick = () => {
+        if (!pendingConfirm || busy) return;
+        const { id, action } = pendingConfirm;
+        lastConfirmedAction = action;
+        clearConfirm();
+        status(
+          action === "upload"
+            ? "正在上传到 Apifox，请稍候…"
+            : action === "export"
+              ? "正在写入 OpenAPI 文件，请稍候…"
+              : "正在发送调试请求，请稍候…",
+        );
+        send({ op: "confirm-action", confirmId: id, accepted: true });
+      };
+      $("confirm-cancel").onclick = () => {
+        if (!pendingConfirm || busy) return;
+        const { id, action } = pendingConfirm;
+        lastConfirmedAction = action;
+        clearConfirm();
+        send({ op: "confirm-action", confirmId: id, accepted: false });
+      };
+      document.addEventListener("keydown", (e) => {
+        if (
+          e.key === "Escape" &&
+          pendingConfirm &&
+          !busy &&
+          $("context-menu").classList.contains("hidden") &&
+          $("project-picker").classList.contains("hidden")
+        ) {
+          e.preventDefault();
+          $("confirm-cancel").click();
+        }
+      });
       openidea.onMessage((raw) => {
         const v = typeof raw === "string" ? JSON.parse(raw) : raw;
         handleHostMessage(v);

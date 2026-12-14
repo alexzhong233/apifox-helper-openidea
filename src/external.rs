@@ -95,7 +95,7 @@ fn resolve_external_classes_impl(
         .map(|r| r.trim_end_matches(['/', '\\']).to_string())
         .collect();
 
-    let mut deps = collect_project_deps(project, &active_roots);
+    let mut deps = collect_project_deps(project, &active_roots, task)?;
     let mut jar_count = 0usize;
 
     if !active_roots.is_empty() {
@@ -928,13 +928,24 @@ fn resolve_effective_pom(
     }
 }
 
-fn collect_project_deps(project: &host::Project, repo_roots: &[String]) -> ProjectDeps {
+fn collect_project_deps(
+    project: &host::Project,
+    repo_roots: &[String],
+    task: Option<&host::Task>,
+) -> Result<ProjectDeps, Error> {
+    check_cancelled(task)?;
     let mut out = ProjectDeps::default();
     let mut poms = Vec::new();
     let mut fp = 0xcbf29ce484222325u64;
     if let Ok(mut files) = project.find_files("**/pom.xml", MAX_POM_FILES) {
         files.sort();
-        for path in files {
+        for (i, path) in files.into_iter().enumerate() {
+            check_cancelled(task)?;
+            if let Some(t) = task
+                && (i == 0 || i % 8 == 0)
+            {
+                t.report(0, None, Some("正在读取 Maven POM 配置..."));
+            }
             if !source::ignored_path(&path)
                 && let Ok(text) = project.read_file(&path)
             {
@@ -970,6 +981,12 @@ fn collect_project_deps(project: &host::Project, repo_roots: &[String]) -> Proje
     let mut declared_map: BTreeMap<(String, String), Option<String>> = BTreeMap::new();
 
     for idx in 0..poms.len() {
+        check_cancelled(task)?;
+        if let Some(t) = task
+            && (idx == 0 || idx % 4 == 0)
+        {
+            t.report(0, None, Some("正在解析 Maven 依赖版本..."));
+        }
         let chain = collect_pom_chain(
             idx,
             &poms,
@@ -1023,14 +1040,19 @@ fn collect_project_deps(project: &host::Project, repo_roots: &[String]) -> Proje
         out.declared_deps.push((g, a, v));
     }
 
-    collect_gradle_deps(project, &mut out);
-    out
+    collect_gradle_deps(project, &mut out, task)?;
+    Ok(out)
 }
 
-fn collect_gradle_deps(project: &host::Project, out: &mut ProjectDeps) {
+fn collect_gradle_deps(
+    project: &host::Project,
+    out: &mut ProjectDeps,
+    task: Option<&host::Task>,
+) -> Result<(), Error> {
     let mut catalog_versions = HashMap::new();
     if let Ok(files) = project.find_files("**/libs.versions.toml", 20) {
         for path in files {
+            check_cancelled(task)?;
             if let Ok(text) = project.read_file(&path) {
                 let mut section = "";
                 for line in text.lines() {
@@ -1061,6 +1083,7 @@ fn collect_gradle_deps(project: &host::Project, out: &mut ProjectDeps) {
     for glob in ["**/build.gradle", "**/build.gradle.kts"] {
         if let Ok(files) = project.find_files(glob, 100) {
             for path in files {
+                check_cancelled(task)?;
                 if !source::ignored_path(&path)
                     && let Ok(text) = project.read_file(&path)
                 {
@@ -1069,6 +1092,7 @@ fn collect_gradle_deps(project: &host::Project, out: &mut ProjectDeps) {
             }
         }
     }
+    Ok(())
 }
 
 fn parse_gradle_library_toml(rhs: &str, versions: &HashMap<String, String>, out: &mut ProjectDeps) {
@@ -1863,6 +1887,9 @@ fn maven_classpath(
 
     let output = match project.run_process("mvn", &args, None) {
         Ok(out) => out,
+        Err(Error::Cancelled) if task.is_some_and(|t| t.is_cancelled()) => {
+            return Err(Error::Cancelled);
+        }
         Err(_) => {
             FAILED_MVN_FINGERPRINTS.with(|s| {
                 s.borrow_mut().insert(fingerprint);

@@ -1514,7 +1514,11 @@ fn mvn_fallback_passes_offline_flag_when_invoked_and_respects_task_cancellation(
     let _ = scan(&h.invocation(), "project").expect("scan completes even if mvn fails");
     assert!(saw_offline.load(std::sync::atomic::Ordering::SeqCst));
 
-    // Pre-cancelled task returns Error::Cancelled from resolve_external_classes_with_task
+    // Pre-cancelled task returns Error::Cancelled from resolve_external_classes_with_task (even with pom.xml)
+    h.add_file(
+        "pom.xml",
+        r#"<project><modelVersion>4.0.0</modelVersion><groupId>demo</groupId><artifactId>app</artifactId><version>1.0.0</version></project>"#,
+    );
     let task = openidea_plugin::host::begin_task("cancel-test", true);
     h.cancel_tasks();
     let classes = vec![apifox_helper_openidea::source::Class {

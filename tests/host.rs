@@ -1413,3 +1413,137 @@ fn large_scan_is_chunked_below_host_limit_when_exceeding_view_message_threshold(
     );
     assert_eq!(assembled["export"]["document"]["paths"], json!({}));
 }
+
+#[test]
+fn upload_keeps_single_task_alive_across_scan_confirm_and_fetch() {
+    let h = MockHost::install().with_capabilities(&[
+        "project.read",
+        "project.write",
+        "editor.read",
+        "storage",
+        "secrets",
+        "net:api.apifox.com",
+    ]);
+    h.add_file("Api.java", API);
+    h.set_secret("apifox_token", "test-token-only");
+    host::storage::set(
+        "config:/project",
+        &serde_json::to_string(&Config {
+            project_id: "123".into(),
+            ..Default::default()
+        })
+        .unwrap(),
+    )
+    .unwrap();
+    let export = scan(&h.invocation(), "project").unwrap();
+    let id = export.endpoints[0].operation["operationId"].clone();
+    let before_tasks = h.tasks().len();
+
+    h.on_fetch(|_| {
+        Ok(openidea_plugin::HttpResponse {
+            status: 200,
+            body: br#"{"data":{"counters":{"endpointCreated":1,"endpointUpdated":0,"schemaCreated":1}}}"#.to_vec(),
+            ..Default::default()
+        })
+    });
+    h.answer_next_prompt(Some(&["yes"]));
+
+    let mut p = ApifoxHelper;
+    let reply = view_message(
+        &mut p,
+        &h,
+        json!({"op": "upload", "scope": "project", "selected": [id]}),
+    );
+    assert_eq!(reply["op"], "notice", "{reply}");
+
+    let tasks = h.tasks();
+    assert_eq!(tasks.len(), before_tasks + 1);
+    let upload_task = tasks.last().unwrap();
+    assert_eq!(upload_task.title, "同步到 Apifox");
+    assert!(upload_task.ended);
+    let messages: Vec<&str> = upload_task
+        .reports
+        .iter()
+        .filter_map(|(_, _, m)| m.as_deref())
+        .collect();
+    let scan_idx = messages
+        .iter()
+        .position(|m| *m == "正在发现项目源码...")
+        .unwrap();
+    let confirm_idx = messages
+        .iter()
+        .position(|m| *m == "等待确认同步...")
+        .unwrap();
+    let upload_idx = messages
+        .iter()
+        .position(|m| *m == "正在上传到 Apifox...")
+        .unwrap();
+    assert!(scan_idx < confirm_idx && confirm_idx < upload_idx);
+}
+
+#[test]
+fn upload_fetch_cancellation_reports_chinese_stage_error() {
+    let h = MockHost::install().with_capabilities(&[
+        "project.read",
+        "project.write",
+        "editor.read",
+        "storage",
+        "secrets",
+        "net:api.apifox.com",
+    ]);
+    h.add_file("Api.java", API);
+    h.set_secret("apifox_token", "test-token-only");
+    host::storage::set(
+        "config:/project",
+        &serde_json::to_string(&Config {
+            project_id: "123".into(),
+            ..Default::default()
+        })
+        .unwrap(),
+    )
+    .unwrap();
+    let export = scan(&h.invocation(), "project").unwrap();
+    let id = export.endpoints[0].operation["operationId"].clone();
+
+    h.on_fetch(|_| Err(openidea_plugin::Error::Cancelled));
+    h.answer_next_prompt(Some(&["yes"]));
+
+    let mut p = ApifoxHelper;
+    let reply = view_message(
+        &mut p,
+        &h,
+        json!({"op": "upload", "scope": "project", "selected": [id]}),
+    );
+    assert_eq!(reply["op"], "error", "{reply}");
+    let msg = reply["message"].as_str().unwrap();
+    assert_ne!(msg, "cancelled");
+    assert!(msg.contains("上传 OpenAPI 到 Apifox"), "unexpected: {msg}");
+}
+
+#[test]
+fn confirm_action_rejects_invalid_or_replayed_id_without_uploading() {
+    let h = MockHost::install().with_capabilities(&[
+        "project.read",
+        "storage",
+        "secrets",
+        "net:api.apifox.com",
+    ]);
+    h.set_secret("apifox_token", "test-token-only");
+    let mut p = ApifoxHelper;
+
+    let rejected = view_message(
+        &mut p,
+        &h,
+        json!({"op": "confirm-action", "confirmId": "confirm-99999", "accepted": true}),
+    );
+    assert_eq!(rejected["op"], "error", "{rejected}");
+    assert!(h.requests().is_empty());
+
+    let cancelled = view_message(
+        &mut p,
+        &h,
+        json!({"op": "confirm-action", "confirmId": "confirm-99999", "accepted": false}),
+    );
+    assert_eq!(cancelled["op"], "notice", "{cancelled}");
+    assert!(h.requests().is_empty());
+}

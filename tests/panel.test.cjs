@@ -1779,3 +1779,77 @@ test("侧栏直接保存与清除访问令牌，不污染配置脏状态与项�
   assert.equal(p.$("clear-token").classList.contains("hidden"), true);
   p.dom.window.close();
 });
+
+test("宿主原生确认不可用时展示侧栏确认卡片，确认、取消、XSS 转义和切换项目均安全", () => {
+  const p = panel(localState("/A", "8001"));
+  scanLocal(p, "A接口");
+  context(p, p.$("list").querySelector("[data-endpoint]"));
+  action(p, "upload");
+  p.reply({
+    op: "confirm-action",
+    confirmId: "confirm-1",
+    action: "upload",
+    title: "同步到 Apifox<img src=x onerror=1>",
+    body: "确认正文<script>alert(1)</script>",
+    okLabel: "确认同步",
+  });
+  assert.equal(p.$("confirm-box").classList.contains("hidden"), false);
+  assert.equal(p.$("confirm-box").querySelector("img"), null);
+  assert.equal(p.$("confirm-box").querySelector("script"), null);
+  assert.equal(
+    p.$("confirm-title").textContent,
+    "同步到 Apifox<img src=x onerror=1>",
+  );
+  assert.equal(
+    p.$("confirm-body").textContent,
+    "确认正文<script>alert(1)</script>",
+  );
+
+  p.$("confirm-ok").click();
+  assert.equal(p.$("confirm-box").classList.contains("hidden"), true);
+  assert.deepEqual(p.sent.at(-1), {
+    op: "confirm-action",
+    confirmId: "confirm-1",
+    accepted: true,
+  });
+  p.reply({
+    op: "notice",
+    message: "同步完成：接口新增 1，更新 0，忽略 0；模型新增 0，更新 0",
+  });
+  assert.equal(p.$("status").classList.contains("success"), true);
+
+  context(p, p.$("list").querySelector("[data-endpoint]"));
+  action(p, "upload");
+  p.reply({
+    op: "confirm-action",
+    confirmId: "confirm-2",
+    action: "upload",
+    title: "同步到 Apifox",
+    body: "再次确认",
+    okLabel: "确认同步",
+  });
+  p.$("confirm-cancel").click();
+  assert.equal(p.$("confirm-box").classList.contains("hidden"), true);
+  assert.deepEqual(p.sent.at(-1), {
+    op: "confirm-action",
+    confirmId: "confirm-2",
+    accepted: false,
+  });
+  p.reply({ op: "notice", message: "已取消同步" });
+  assert.equal(p.$("status").classList.contains("success"), false);
+
+  context(p, p.$("list").querySelector("[data-endpoint]"));
+  action(p, "upload");
+  p.reply({
+    op: "confirm-action",
+    confirmId: "confirm-3",
+    action: "upload",
+    title: "同步到 Apifox",
+    body: "切项目测试",
+    okLabel: "确认同步",
+  });
+  assert.equal(p.$("confirm-box").classList.contains("hidden"), false);
+  changeLocalProject(p, localState("/B", "8002"));
+  assert.equal(p.$("confirm-box").classList.contains("hidden"), true);
+  p.window.close();
+});
