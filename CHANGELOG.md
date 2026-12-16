@@ -1,5 +1,12 @@
 # 更新记录
 
+## 0.1.23 — 2026-12-16
+
+- 新增多模块 Apifox 模块在线查询与映射配置（#9、#11）：依据官方 ApifoxHelper 2.1.2-262 字节码核对 `GET /api/v1/projects/{projectId}/modules` 协议（`Authorization`、`X-Project-Id`、`X-Client-Version: 2.7.17`），在侧栏「Apifox 设置 → 模块映射」按本地 Maven/Gradle 模块选择目标 Apifox 模块（自动标记默认模块，或手动填写 ID）及上传路径前缀；64 位模块 ID 全链路以十进制字符串传递，避免精度丢失。
+- 支持根目录及子模块 `.apifox-helper.properties` 中的静态 `class.prefix.path`（子模块就近覆盖根目录；侧栏填写非空前缀时优先覆盖，不叠加），继续拒绝 Groovy 脚本与动态表达式并给出提示。
+- 新增按目标 Apifox 模块分批上传：合并同目标模块接口、自动裁剪未引用的 `components.schemas`、规范拼接 `/` 前缀与路径、拦截批内 `(path, method)` 路由冲突，并在部分批次失败时明确回报已完成与失败批次；切换远端项目/服务器/令牌或刷新模块列表时保留未保存草稿并即时清理旧远端模块选择。
+- 更新 `README.md`、`docs/configuration.md` 与 `docs/compatibility.md`，移除不再相关的 `spring-api-export` 对比与致谢描述。
+
 ## 0.1.22 — 2026-12-14
 
 - 修复侧栏同步与导出覆盖在等待宿主原生确认期间取消后台任务时仍降级弹出侧栏确认框的问题：原生 `host::confirm` 返回后优先检查 `task.is_cancelled()`，已取消即刻终止当前操作且不暂存待确认任务；保留原任务仍有效时的侧栏模态确认降级。
