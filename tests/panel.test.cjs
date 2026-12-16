@@ -2047,3 +2047,57 @@ test("手动将已保存的模块映射清空为默认后，刷新模块列表�
   assert.equal(rowA().querySelector(".module-target").value, "");
   p.window.close();
 });
+
+test("请求期间切换项目或服务器时丢弃旧目标的延迟模块查询响应与报错", () => {
+  const p = panel(localState("/project", "42"));
+  p.reply({ op: "scan", export: moduleExport() });
+
+  // 在项目 42 发起查询，尚未返回时切到项目 43
+  p.$("load-modules").click();
+  p.$("project_id").value = "43";
+  p.$("project_id").dispatchEvent(new p.window.Event("input"));
+  p.reply({
+    op: "modules",
+    private_api_url: "",
+    project_id: "42",
+    modules: [{ id: "11", name: "用户", is_default: true }],
+  });
+
+  const rowA = () => p.$("module-rows").querySelectorAll(".module-row")[0];
+  assert.deepEqual(
+    [...rowA().querySelector(".module-target").options].map((o) => o.value),
+    ["", "manual"],
+  );
+  assert.equal(rowA().querySelector(".module-target").value, "");
+  p.$("save-config").click();
+  const saved = p.sent.at(-1);
+  assert.equal(saved.op, "save-config");
+  assert.equal(saved.config.project_id, "43");
+  assert.deepEqual(saved.config.module_settings, {});
+  p.reply({
+    op: "config",
+    saved: true,
+    config: { ...localState("/project", "43").config, module_settings: {} },
+  });
+
+  // 未携带 project_id 的旧响应也通过 pendingModulesKey 丢弃；延迟报错同样丢弃
+  p.$("load-modules").click();
+  p.$("project_id").value = "44";
+  p.$("project_id").dispatchEvent(new p.window.Event("input"));
+  p.reply({
+    op: "modules",
+    modules: [{ id: "99", name: "旧模块", is_default: false }],
+  });
+  assert.deepEqual(
+    [...rowA().querySelector(".module-target").options].map((o) => o.value),
+    ["", "manual"],
+  );
+
+  p.$("load-modules").click();
+  p.$("private_api_url").value = "https://private.example";
+  p.$("private_api_url").dispatchEvent(new p.window.Event("input"));
+  p.reply({ op: "error", message: "旧项目报错" });
+  assert.equal(p.$("module-mapping-status").textContent, "");
+  assert.doesNotMatch(p.$("status").textContent, /旧项目报错/);
+  p.window.close();
+});

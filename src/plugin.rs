@@ -1745,7 +1745,12 @@ impl Views for ApifoxHelper {
                             config.project_id = id.trim().into();
                         }
                         let modules = apifox::list_modules(&config)?;
-                        Ok(json!({"op":"modules","modules":modules}))
+                        Ok(json!({
+                            "op": "modules",
+                            "modules": modules,
+                            "private_api_url": config.private_api_url.trim(),
+                            "project_id": config.project_id,
+                        }))
                     }
                     "save-config" => {
                         save_config(ctx, &v["config"])?;

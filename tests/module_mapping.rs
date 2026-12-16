@@ -435,6 +435,8 @@ fn panel_lists_modules_and_executes_batch_upload_and_failure_reporting() {
     });
     let reply = view_message(&mut p, &h, json!({"op":"list-modules","project_id":"777"}));
     assert_eq!(reply["op"], "modules");
+    assert_eq!(reply["project_id"], "777");
+    assert_eq!(reply["private_api_url"], "");
     assert_eq!(reply["modules"][0]["name"], "用户");
     assert_eq!(reply["modules"][0]["is_default"], true);
     assert_eq!(reply["modules"][1]["id"], "22");

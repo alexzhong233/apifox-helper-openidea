@@ -1227,6 +1227,7 @@
         treeSearch = "";
       let remoteModules = [],
         modulesKey = "",
+        pendingModulesKey = "",
         moduleListMessage = "",
         moduleDrafts = new Map(),
         lastRemoteProjectId = "";
@@ -1542,6 +1543,7 @@
         projectListMessage = "";
         remoteModules = [];
         modulesKey = "";
+        pendingModulesKey = "";
         moduleListMessage = "";
         moduleDrafts = new Map();
         lastRemoteProjectId = "";
@@ -3072,10 +3074,13 @@
       $("load-modules").onclick = () => {
         if (busy) return;
         moduleListMessage = "";
+        const privateApiUrl = $("private_api_url").value.trim();
+        const projectId = $("project_id").value.trim();
+        pendingModulesKey = privateApiUrl + "|" + projectId;
         send({
           op: "list-modules",
-          private_api_url: $("private_api_url").value.trim(),
-          project_id: $("project_id").value.trim(),
+          private_api_url: privateApiUrl,
+          project_id: projectId,
         });
       };
       function projectCaption() {
@@ -3593,8 +3598,19 @@
           renderProjects();
           projectCaption();
         } else if (v.op === "modules") {
+          const replyKey =
+            v.project_id !== undefined || v.private_api_url !== undefined
+              ? (v.private_api_url || "").trim() +
+                "|" +
+                (v.project_id || "").trim()
+              : pendingModulesKey;
+          pendingModulesKey = "";
+          if (replyKey !== currentModulesKey()) {
+            renderModuleRows();
+            return;
+          }
           remoteModules = v.modules;
-          modulesKey = currentModulesKey();
+          modulesKey = replyKey;
           moduleListMessage = v.modules.length
             ? ""
             : "该项目暂无可选模块，将使用默认模块。";
@@ -3615,16 +3631,23 @@
         } else if (v.op === "error") {
           const effectiveAction =
             action === "confirm-action" ? lastConfirmedAction : action;
+          if (action === "list-modules") {
+            const stale =
+              pendingModulesKey !== "" &&
+              pendingModulesKey !== currentModulesKey();
+            pendingModulesKey = "";
+            if (stale) return;
+            status(v.message, true);
+            moduleListMessage = v.message;
+            renderModuleRows();
+            return;
+          }
           status(v.message, true);
           if (effectiveAction === "upload" || effectiveAction === "export")
             revealStatus();
           if (action === "list-projects") {
             projectListMessage = v.message;
             renderProjects();
-          }
-          if (action === "list-modules") {
-            moduleListMessage = v.message;
-            renderModuleRows();
           }
         } else if (v.op === "notice") {
           const effectiveAction =
