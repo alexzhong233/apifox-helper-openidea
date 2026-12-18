@@ -1139,27 +1139,37 @@ fn collect_ancestors_with_broken<'a>(
     let mut broken_warnings = BTreeSet::new();
     let mut seen = BTreeSet::new();
     seen.insert(c.qualified());
-    let mut queue = std::collections::VecDeque::new();
+    let mut queue: std::collections::VecDeque<(&'a Class, BTreeMap<String, Type>)> =
+        std::collections::VecDeque::new();
     queue.push_back((c, BTreeMap::new()));
     while let Some((curr, bindings)) = queue.pop_front() {
         for base in curr.bases.iter().chain(curr.interfaces.iter()) {
-            let raw_ty = Type::parse(base).substitute(&bindings);
-            match index.resolve(&raw_ty.name, curr, false) {
+            let parsed = Type::parse(base);
+            let (parent_name, prebound_args) = if let Some(subst) = bindings.get(&parsed.name) {
+                (subst.name.as_str(), Some(&subst.args))
+            } else {
+                (parsed.name.as_str(), None)
+            };
+            match index.resolve(parent_name, curr, false) {
                 ResolveOutcome::Found(parent) => {
                     if seen.insert(parent.qualified()) {
-                        let bound_args: Vec<Type> = raw_ty
-                            .args
-                            .iter()
-                            .map(|arg| {
-                                bound_type_with_broken(
-                                    arg,
-                                    curr,
-                                    index,
-                                    &bindings,
-                                    &mut broken_warnings,
-                                )
-                            })
-                            .collect();
+                        let bound_args: Vec<Type> = if let Some(args) = prebound_args {
+                            args.clone()
+                        } else {
+                            parsed
+                                .args
+                                .iter()
+                                .map(|arg| {
+                                    bound_type_with_broken(
+                                        arg,
+                                        curr,
+                                        index,
+                                        &bindings,
+                                        &mut broken_warnings,
+                                    )
+                                })
+                                .collect()
+                        };
                         let next_bindings: BTreeMap<String, Type> =
                             parent.generics.iter().cloned().zip(bound_args).collect();
                         ancestors.push((parent, next_bindings.clone()));

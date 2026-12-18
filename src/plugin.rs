@@ -3614,4 +3614,93 @@ mod tests {
             export.warnings
         );
     }
+
+    #[test]
+    fn ancestor_generic_bindings_are_not_double_substituted() {
+        let h = openidea_plugin::mock::MockHost::install().with_capabilities(&[
+            "project.read",
+            "editor.read",
+            "storage",
+        ]);
+        h.add_file("src/A.java", "public class A { public String dtoField; }\n");
+        h.add_file(
+            "src/Parent.java",
+            "public class Parent<T> {\n    @GetMapping(\"/a\") public T getA() { return null; }\n}\n",
+        );
+        h.add_file(
+            "src/Mid.java",
+            "public class Mid<A, B> extends Parent<B> {}\n",
+        );
+        h.add_file(
+            "src/Ctrl.java",
+            "@RestController\npublic class Ctrl extends Mid<String, A> {}\n",
+        );
+
+        let export = scan(&h.invocation(), "project").unwrap();
+        assert!(export.warnings.is_empty(), "{:?}", export.warnings);
+        assert_eq!(export.endpoints.len(), 1);
+        let schema_ref = export.endpoints[0].operation["responses"]["200"]["content"]
+            ["application/json"]["schema"]["$ref"]
+            .as_str();
+        assert_eq!(schema_ref, Some("#/components/schemas/A"));
+        assert!(
+            export.document["components"]["schemas"]["A"]["properties"]
+                .get("dtoField")
+                .is_some()
+        );
+    }
+
+    #[test]
+    fn broken_kotlin_backtick_type_blocks_importing_controller() {
+        let h = openidea_plugin::mock::MockHost::install().with_capabilities(&[
+            "project.read",
+            "editor.read",
+            "storage",
+        ]);
+        h.add_file(
+            "src/dto/BacktickModels.kt",
+            "package dto\ndata class `User-Dto`(val id: Long",
+        );
+        h.add_file(
+            "src/web/BacktickController.kt",
+            "package web\nimport dto.`User-Dto`\n@RestController\nclass BacktickController {\n    @GetMapping(\"/bt\") fun bt(): `User-Dto`? = null\n}\n",
+        );
+        host::storage::set(
+            "config:/project",
+            &serde_json::to_string(&Config {
+                project_id: "123".into(),
+                ..Default::default()
+            })
+            .unwrap(),
+        )
+        .unwrap();
+
+        let export = scan(&h.invocation(), "project").unwrap();
+        let bt_id = export.endpoints[0].operation["operationId"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        let filtered = filter_export(export, &[bt_id]).unwrap();
+        assert!(
+            filtered
+                .warnings
+                .iter()
+                .any(|w| w.contains("src/dto/BacktickModels.kt")),
+            "filter_export should retain backtick model warning: {:?}",
+            filtered.warnings
+        );
+        assert!(prepare_upload_confirmation(&h.invocation(), &filtered).is_err());
+
+        h.select_paths(&["src/web/BacktickController.kt"]);
+        let selected = scan(&h.invocation(), "selection").unwrap();
+        assert!(
+            selected
+                .warnings
+                .iter()
+                .any(|w| w.contains("src/dto/BacktickModels.kt")),
+            "selection scan should retain backtick model warning: {:?}",
+            selected.warnings
+        );
+        assert!(prepare_upload_confirmation(&h.invocation(), &selected).is_err());
+    }
 }

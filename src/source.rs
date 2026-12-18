@@ -1860,7 +1860,8 @@ fn syntax_issues(ts: &[Token]) -> Vec<String> {
 }
 
 pub fn broken_source_summary(path: &str, source: &str, warning: String) -> BrokenSource {
-    let ts = lex_with_mode(source, path.ends_with(".kt"));
+    let kotlin = path.ends_with(".kt");
+    let ts = lex_with_mode(source, kotlin);
     let mut package = String::new();
     let mut i = 0;
     while i < ts.len() {
@@ -1908,21 +1909,28 @@ pub fn broken_source_summary(path: &str, source: &str, warning: String) -> Broke
                 if idx == 0 || !matches!(t(&ts, idx - 1), "." | "::") =>
             {
                 let next = t(&ts, idx + 1);
-                if is_simple_ident(next)
-                    && !matches!(
-                        next,
-                        "class"
-                            | "interface"
-                            | "enum"
-                            | "record"
-                            | "object"
-                            | "companion"
-                            | "where"
-                            | "extends"
-                            | "implements"
-                    )
+                let is_kotlin_backtick =
+                    kotlin && next.len() >= 3 && next.starts_with('`') && next.ends_with('`');
+                if is_kotlin_backtick
+                    || (is_simple_ident(next)
+                        && !matches!(
+                            next,
+                            "class"
+                                | "interface"
+                                | "enum"
+                                | "record"
+                                | "object"
+                                | "companion"
+                                | "where"
+                                | "extends"
+                                | "implements"
+                        ))
                 {
+                    let unescaped = next.replace('`', "");
                     simple_names.insert(next.to_string());
+                    if unescaped != next {
+                        simple_names.insert(unescaped.clone());
+                    }
                     for start in 0..=enclosing.len() {
                         let mut parts: Vec<&str> =
                             enclosing[start..].iter().map(|(n, _)| n.as_str()).collect();
@@ -1932,9 +1940,20 @@ pub fn broken_source_summary(path: &str, source: &str, warning: String) -> Broke
                             simple_names.insert(nested.clone());
                         }
                         if package.is_empty() {
-                            qualified_names.insert(nested);
+                            qualified_names.insert(nested.clone());
                         } else {
                             qualified_names.insert(format!("{package}.{nested}"));
+                        }
+                        if nested.contains('`') {
+                            let nested_unescaped = nested.replace('`', "");
+                            if nested_unescaped != unescaped {
+                                simple_names.insert(nested_unescaped.clone());
+                            }
+                            if package.is_empty() {
+                                qualified_names.insert(nested_unescaped);
+                            } else {
+                                qualified_names.insert(format!("{package}.{nested_unescaped}"));
+                            }
                         }
                     }
                     pending_type = Some(next.to_string());
