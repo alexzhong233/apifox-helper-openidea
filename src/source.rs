@@ -1896,23 +1896,36 @@ pub fn broken_source_summary(path: &str, source: &str, warning: String) -> Broke
     }
 
     let mut depth = 0usize;
+    let mut paren_depth = 0usize;
+    let mut bracket_depth = 0usize;
     let mut enclosing: Vec<(String, usize)> = Vec::new();
     let mut pending_type: Option<String> = None;
     let mut idx = 0;
     while idx < ts.len() {
         let tok = t(&ts, idx);
         match tok {
+            "(" => paren_depth += 1,
+            ")" => paren_depth = paren_depth.saturating_sub(1),
+            "[" => bracket_depth += 1,
+            "]" => bracket_depth = bracket_depth.saturating_sub(1),
             "class" | "interface" | "enum" | "record" | "object"
-                if idx == 0 || t(&ts, idx - 1) != "." =>
+                if paren_depth == 0
+                    && bracket_depth == 0
+                    && (idx == 0 || t(&ts, idx - 1) != ".") =>
             {
                 let next = t(&ts, idx + 1);
-                if next
-                    .chars()
-                    .next()
-                    .is_some_and(|ch| ch.is_ascii_alphabetic() || ch == '_' || ch == '$')
+                if is_simple_ident(next)
                     && !matches!(
                         next,
-                        "class" | "interface" | "enum" | "record" | "object" | "companion"
+                        "class"
+                            | "interface"
+                            | "enum"
+                            | "record"
+                            | "object"
+                            | "companion"
+                            | "where"
+                            | "extends"
+                            | "implements"
                     )
                 {
                     simple_names.insert(next.to_string());
@@ -1935,13 +1948,13 @@ pub fn broken_source_summary(path: &str, source: &str, warning: String) -> Broke
                     pending_type = Some(next.to_string());
                 }
             }
-            "{" => {
+            "{" if paren_depth == 0 && bracket_depth == 0 => {
                 depth += 1;
                 if let Some(name) = pending_type.take() {
                     enclosing.push((name, depth));
                 }
             }
-            "}" => {
+            "}" if paren_depth == 0 && bracket_depth == 0 => {
                 while enclosing.last().is_some_and(|(_, d)| *d >= depth) {
                     enclosing.pop();
                 }
@@ -1949,6 +1962,11 @@ pub fn broken_source_summary(path: &str, source: &str, warning: String) -> Broke
                 pending_type = None;
             }
             ";" => {
+                pending_type = None;
+            }
+            "fun" | "val" | "var" | "import" | "package" | "typealias"
+                if paren_depth == 0 && bracket_depth == 0 =>
+            {
                 pending_type = None;
             }
             _ => (),

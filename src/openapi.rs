@@ -1,6 +1,6 @@
 //! 将源码契约转换为 OpenAPI，上传前保留解析告警，避免静默覆盖不完整模型。
 use crate::{
-    schema::{ClassIndex, Schemas, Type, decorate, typed_value},
+    schema::{ClassIndex, ResolveOutcome, Schemas, Type, decorate, typed_value},
     source::{self, Class, Method, annotation, has},
 };
 use serde::{Deserialize, Serialize};
@@ -1047,7 +1047,6 @@ type AncestorBindings<'a> = Vec<(&'a Class, BTreeMap<String, Type>)>;
 fn collect_ancestors_with_broken<'a>(
     c: &'a Class,
     index: &ClassIndex<'a>,
-    broken_sources: &[source::BrokenSource],
 ) -> (AncestorBindings<'a>, Vec<String>) {
     let mut ancestors = Vec::new();
     let mut broken_warnings = BTreeSet::new();
@@ -1057,26 +1056,29 @@ fn collect_ancestors_with_broken<'a>(
     queue.push_back((c, BTreeMap::new()));
     while let Some((curr, bindings)) = queue.pop_front() {
         for base in curr.bases.iter().chain(curr.interfaces.iter()) {
-            let ty = bound_type(&Type::parse(base), curr, index, &bindings);
-            if let Some(parent) = index.resolve_quiet(&ty.name, curr) {
-                if parent.is_external {
-                    broken_warnings.extend(crate::schema::matching_broken_qualified_warnings(
-                        broken_sources,
-                        &parent.qualified(),
-                    ));
+            let raw_ty = Type::parse(base).substitute(&bindings);
+            match index.resolve(&raw_ty.name, curr, false) {
+                ResolveOutcome::Found(parent) => {
+                    if seen.insert(parent.qualified()) {
+                        let next_bindings: BTreeMap<String, Type> = parent
+                            .generics
+                            .iter()
+                            .cloned()
+                            .zip(
+                                raw_ty
+                                    .args
+                                    .iter()
+                                    .map(|arg| bound_type(arg, curr, index, &bindings)),
+                            )
+                            .collect();
+                        ancestors.push((parent, next_bindings.clone()));
+                        queue.push_back((parent, next_bindings));
+                    }
                 }
-                if seen.insert(parent.qualified()) {
-                    let next_bindings: BTreeMap<String, Type> =
-                        parent.generics.iter().cloned().zip(ty.args).collect();
-                    ancestors.push((parent, next_bindings.clone()));
-                    queue.push_back((parent, next_bindings));
+                ResolveOutcome::Broken(warnings) => {
+                    broken_warnings.extend(warnings);
                 }
-            } else {
-                broken_warnings.extend(crate::schema::matching_broken_warnings(
-                    broken_sources,
-                    &ty.name,
-                    curr,
-                ));
+                ResolveOutcome::Ambiguous(_) | ResolveOutcome::Missing => {}
             }
         }
     }
@@ -1106,7 +1108,7 @@ fn effective_controller<'a>(
     index: &ClassIndex<'a>,
 ) -> (Class, Vec<String>, Vec<&'a Class>, Vec<EffectiveMethod<'a>>) {
     let (effective_class, base_paths, base_contexts, methods, _, _) =
-        effective_controller_with_broken(c, index, &[]);
+        effective_controller_with_broken(c, index);
     (effective_class, base_paths, base_contexts, methods)
 }
 
@@ -1114,7 +1116,6 @@ fn effective_controller<'a>(
 fn effective_controller_with_broken<'a>(
     c: &'a Class,
     index: &ClassIndex<'a>,
-    broken_sources: &[source::BrokenSource],
 ) -> (
     Class,
     Vec<String>,
@@ -1123,7 +1124,7 @@ fn effective_controller_with_broken<'a>(
     Vec<String>,
     Vec<String>,
 ) {
-    let (ancestors, broken_warnings) = collect_ancestors_with_broken(c, index, broken_sources);
+    let (ancestors, broken_warnings) = collect_ancestors_with_broken(c, index);
     let ancestor_paths: Vec<String> = ancestors
         .iter()
         .filter(|(parent, _)| !parent.is_external && !parent.path.is_empty())
@@ -1529,7 +1530,7 @@ pub fn generate_with_diagnostics(
             effective_methods,
             ancestor_paths,
             controller_broken_warnings,
-        ) = effective_controller_with_broken(c, &schemas.index, broken_sources);
+        ) = effective_controller_with_broken(c, &schemas.index);
         let controller_rule_warnings: Vec<String> = rule_warnings
             .iter()
             .filter(|rw| {

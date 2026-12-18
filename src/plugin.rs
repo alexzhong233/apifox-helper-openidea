@@ -3079,4 +3079,236 @@ mod tests {
             "method scan inside broken file should not blame ABroken.java: {broken_err}"
         );
     }
+
+    #[test]
+    fn broken_same_package_or_wildcard_source_is_not_shadowed_by_other_package_fallback() {
+        let h = openidea_plugin::mock::MockHost::install().with_capabilities(&[
+            "project.read",
+            "editor.read",
+            "storage",
+        ]);
+        h.add_file(
+            "src/model/BaseDto.java",
+            "package model;\npublic class BaseDto { public Long id;",
+        );
+        h.add_file(
+            "src/model/UserDto.java",
+            "package model;\npublic class UserDto extends BaseDto { public String name; }\n",
+        );
+        h.add_file(
+            "src/other/BaseDto.java",
+            "package other;\npublic class BaseDto { public String wrongField; }\n",
+        );
+        h.add_file(
+            "src/web/UserController.java",
+            "package web;\nimport model.UserDto;\n@RestController\npublic class UserController {\n    @GetMapping(\"/user\") public UserDto user() { return null; }\n}\n",
+        );
+        h.add_file(
+            "src/web/OtherController.java",
+            "package web;\nimport other.BaseDto;\n@RestController\npublic class OtherController {\n    @GetMapping(\"/other\") public BaseDto other() { return null; }\n}\n",
+        );
+        h.add_file(
+            "src/web/BaseController.java",
+            "package web;\npublic class BaseController {",
+        );
+        h.add_file(
+            "src/web/ChildController.java",
+            "package web;\n@RestController\npublic class ChildController extends BaseController {\n    @GetMapping(\"/child\") public String child() { return \"ok\"; }\n}\n",
+        );
+        h.add_file(
+            "src/other/BaseController.java",
+            "package other;\n@RequestMapping(\"/wrong\")\npublic class BaseController {}\n",
+        );
+        h.add_file(
+            "src/pkg1/ItemDto.java",
+            "package pkg1;\npublic class ItemDto { public String ok;",
+        );
+        h.add_file(
+            "src/pkg2/ItemDto.java",
+            "package pkg2;\npublic class ItemDto { public String wrongItem; }\n",
+        );
+        h.add_file(
+            "src/web/WildcardController.java",
+            "package web;\nimport pkg1.*;\n@RestController\npublic class WildcardController {\n    @GetMapping(\"/item\") public ItemDto item() { return null; }\n}\n",
+        );
+        host::storage::set(
+            "config:/project",
+            &serde_json::to_string(&Config {
+                project_id: "123".into(),
+                ..Default::default()
+            })
+            .unwrap(),
+        )
+        .unwrap();
+
+        let export = scan(&h.invocation(), "project").unwrap();
+        let id_for = |file: &str| {
+            export
+                .endpoints
+                .iter()
+                .find(|ep| ep.file == file)
+                .unwrap()
+                .operation["operationId"]
+                .as_str()
+                .unwrap()
+                .to_owned()
+        };
+
+        let user_filtered =
+            filter_export(export.clone(), &[id_for("src/web/UserController.java")]).unwrap();
+        assert!(
+            user_filtered
+                .warnings
+                .iter()
+                .any(|w| w.contains("src/model/BaseDto.java")),
+            "same-package broken BaseDto should not be shadowed by other.BaseDto: {:?}",
+            user_filtered.warnings
+        );
+        let user_props = &user_filtered.document["components"]["schemas"]["UserDto"]["properties"];
+        assert!(user_props.get("wrongField").is_none(), "{user_props}");
+        assert!(prepare_upload_confirmation(&h.invocation(), &user_filtered).is_err());
+
+        let other_filtered =
+            filter_export(export.clone(), &[id_for("src/web/OtherController.java")]).unwrap();
+        assert!(
+            other_filtered.warnings.is_empty(),
+            "{:?}",
+            other_filtered.warnings
+        );
+        assert!(
+            other_filtered.document["components"]["schemas"]["BaseDto"]["properties"]
+                .get("wrongField")
+                .is_some()
+        );
+        prepare_upload_confirmation(&h.invocation(), &other_filtered)
+            .expect("explicit import of other.BaseDto should stay clean");
+
+        let child_filtered =
+            filter_export(export.clone(), &[id_for("src/web/ChildController.java")]).unwrap();
+        assert_eq!(child_filtered.endpoints[0].path, "/child");
+        assert!(
+            child_filtered
+                .warnings
+                .iter()
+                .any(|w| w.contains("src/web/BaseController.java")),
+            "same-package broken BaseController should not be shadowed by other.BaseController: {:?}",
+            child_filtered.warnings
+        );
+        assert!(prepare_upload_confirmation(&h.invocation(), &child_filtered).is_err());
+
+        let wildcard_id = id_for("src/web/WildcardController.java");
+        let wildcard_filtered = filter_export(export, &[wildcard_id]).unwrap();
+        assert!(
+            wildcard_filtered
+                .warnings
+                .iter()
+                .any(|w| w.contains("src/pkg1/ItemDto.java")),
+            "wildcard broken ItemDto should not be shadowed by pkg2.ItemDto: {:?}",
+            wildcard_filtered.warnings
+        );
+        assert!(prepare_upload_confirmation(&h.invocation(), &wildcard_filtered).is_err());
+
+        h.select_paths(&["src/web/UserController.java"]);
+        let user_sel = scan(&h.invocation(), "selection").unwrap();
+        assert!(
+            user_sel
+                .warnings
+                .iter()
+                .any(|w| w.contains("src/model/BaseDto.java")),
+            "{:?}",
+            user_sel.warnings
+        );
+        assert!(prepare_upload_confirmation(&h.invocation(), &user_sel).is_err());
+
+        h.select_paths(&["src/web/ChildController.java"]);
+        let child_sel = scan(&h.invocation(), "selection").unwrap();
+        assert_eq!(child_sel.endpoints[0].path, "/child");
+        assert!(
+            child_sel
+                .warnings
+                .iter()
+                .any(|w| w.contains("src/web/BaseController.java")),
+            "{:?}",
+            child_sel.warnings
+        );
+        assert!(prepare_upload_confirmation(&h.invocation(), &child_sel).is_err());
+    }
+
+    #[test]
+    fn broken_kotlin_unicode_and_constructor_lambda_nested_types_block_importing_controllers() {
+        let h = openidea_plugin::mock::MockHost::install().with_capabilities(&[
+            "project.read",
+            "editor.read",
+            "storage",
+        ]);
+        h.add_file(
+            "src/dto/Models.kt",
+            "package dto\ndata class 用户(val id: Long",
+        );
+        h.add_file(
+            "src/dto/Outer.kt",
+            "package dto\nclass Outer(val f: () -> Unit = {}) {\n    class Nested(val x: Int\n",
+        );
+        h.add_file(
+            "src/dto/Bodyless.kt",
+            "package dto\ndata class Empty(val id: Int)\nfun helper() {\n    val f = 1\n}\nclass Real {\n    class Inner(val x: Int\n",
+        );
+        h.add_file(
+            "src/web/UnicodeController.java",
+            "package web;\nimport dto.用户;\n@RestController\npublic class UnicodeController {\n    @GetMapping(\"/u\") public 用户 u() { return null; }\n}\n",
+        );
+        h.add_file(
+            "src/web/NestedController.java",
+            "package web;\nimport dto.Outer.Nested;\n@RestController\npublic class NestedController {\n    @GetMapping(\"/n\") public Nested n() { return null; }\n}\n",
+        );
+        h.add_file(
+            "src/web/InnerController.java",
+            "package web;\nimport dto.Real.Inner;\n@RestController\npublic class InnerController {\n    @GetMapping(\"/i\") public Inner i() { return null; }\n}\n",
+        );
+        host::storage::set(
+            "config:/project",
+            &serde_json::to_string(&Config {
+                project_id: "123".into(),
+                ..Default::default()
+            })
+            .unwrap(),
+        )
+        .unwrap();
+
+        let export = scan(&h.invocation(), "project").unwrap();
+        let id_for = |file: &str| {
+            export
+                .endpoints
+                .iter()
+                .find(|ep| ep.file == file)
+                .unwrap()
+                .operation["operationId"]
+                .as_str()
+                .unwrap()
+                .to_owned()
+        };
+
+        for (controller, broken_file) in [
+            ("src/web/UnicodeController.java", "src/dto/Models.kt"),
+            ("src/web/NestedController.java", "src/dto/Outer.kt"),
+            ("src/web/InnerController.java", "src/dto/Bodyless.kt"),
+        ] {
+            let filtered = filter_export(export.clone(), &[id_for(controller)]).unwrap();
+            assert!(
+                filtered.warnings.iter().any(|w| w.contains(broken_file)),
+                "{controller} filter_export should keep {broken_file}: {:?}",
+                filtered.warnings
+            );
+            assert!(prepare_upload_confirmation(&h.invocation(), &filtered).is_err());
+
+            h.select_paths(&[controller]);
+            let selected = scan(&h.invocation(), "selection").unwrap();
+            assert!(
+                selected.warnings.iter().any(|w| w.contains(broken_file)),
+                "{controller} selection scan should keep {broken_file}: {:?}",
+                selected.warnings
+            );
+            assert!(prepare_upload_confirmation(&h.invocation(), &selected).is_err());
+        }
+    }
 }
