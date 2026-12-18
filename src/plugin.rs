@@ -426,6 +426,7 @@ fn load_project_sources(
         .collect();
     let total = production_paths.len();
     let mut classes = Vec::new();
+    let mut syntax_warnings = Vec::new();
     let mut settings = crate::project::ProjectSettings::default();
     let mut bytes = 0;
     set_stage(&mut stage, "解析项目源码");
@@ -449,12 +450,11 @@ fn load_project_sources(
             Ok(parsed) => classes.extend(parsed),
             Err(issues) => {
                 if strict_syntax {
-                    return Err(format!(
-                        "{}：{}，请完成源码编辑后重新扫描",
-                        path,
-                        issues.join("；")
-                    )
-                    .into());
+                    syntax_warnings.push(format!(
+                        "源码语法未完成：{}（{}），请完成源码编辑后重新扫描",
+                        issues.join("；"),
+                        rel
+                    ));
                 }
             }
         }
@@ -465,7 +465,8 @@ fn load_project_sources(
             task.report((i + 1) as u32, Some(total as u32), Some(&rel));
         }
     }
-    let (warnings, rule_prefixes) = load_rule_files(project, root, &mut classes)?;
+    let (mut warnings, rule_prefixes) = load_rule_files(project, root, &mut classes)?;
+    warnings.splice(0..0, syntax_warnings);
     set_stage(&mut stage, "读取应用配置文件");
     if let Some(task) = task {
         task.report(0, None, Some("正在读取应用配置文件..."));
@@ -831,7 +832,22 @@ fn scan_with_task(
             endpoint.module = name.clone();
         }
     }
-    export.warnings.extend(warnings);
+    if scope_name == "project" || export.endpoints.is_empty() {
+        export.warnings.extend(warnings);
+    } else {
+        let selected_files: std::collections::BTreeSet<&str> =
+            export.endpoints.iter().map(|ep| ep.file.as_str()).collect();
+        let selected_modules: std::collections::BTreeSet<&str> = export
+            .endpoints
+            .iter()
+            .map(|ep| ep.module_path.as_str())
+            .collect();
+        export.warnings.extend(
+            warnings.into_iter().filter(|msg| {
+                warning_applies_to_selection(msg, &selected_files, &selected_modules)
+            }),
+        );
+    }
     export.rule_prefixes = rule_prefixes;
     if export.endpoints.is_empty() {
         return Err(format!(
@@ -2190,6 +2206,9 @@ pub fn filter_export(mut export: Export, ids: &[String]) -> Result<Export, Error
     export.document["paths"] = paths;
     // 只同步所选接口可达的模型，避免改变其他接口使用的模型。
     prune_unreferenced_schemas(&mut export.document);
+    let selected_files: BTreeSet<&str> = endpoints.iter().map(|ep| ep.file.as_str()).collect();
+    let selected_modules: BTreeSet<&str> =
+        endpoints.iter().map(|ep| ep.module_path.as_str()).collect();
     if endpoints.len() < total {
         let scoped_warnings: BTreeSet<_> = export
             .endpoints
@@ -2201,7 +2220,10 @@ pub fn filter_export(mut export: Export, ids: &[String]) -> Result<Export, Error
         let mut filtered_warnings: BTreeSet<_> = export
             .warnings
             .into_iter()
-            .filter(|msg| !scoped_warnings.contains(msg))
+            .filter(|msg| {
+                !scoped_warnings.contains(msg)
+                    && warning_applies_to_selection(msg, &selected_files, &selected_modules)
+            })
             .collect();
         let mut filtered_notices: BTreeSet<_> = export
             .notices
@@ -2214,9 +2236,53 @@ pub fn filter_export(mut export: Export, ids: &[String]) -> Result<Export, Error
         }
         export.warnings = filtered_warnings.into_iter().collect();
         export.notices = filtered_notices.into_iter().collect();
+    } else {
+        export
+            .warnings
+            .retain(|msg| warning_applies_to_selection(msg, &selected_files, &selected_modules));
     }
     export.endpoints = endpoints;
     Ok(export)
+}
+
+fn warning_file(msg: &str) -> Option<&str> {
+    for (open, close) in [('（', '）'), ('(', ')')] {
+        let mut rest = msg;
+        while let Some(start) = rest.find(open) {
+            let after = &rest[start + open.len_utf8()..];
+            let Some(end) = after.find(close) else {
+                break;
+            };
+            let candidate = &after[..end];
+            if [".java", ".kt", ".yml", ".yaml", ".properties"]
+                .iter()
+                .any(|ext| candidate.ends_with(ext))
+            {
+                return Some(candidate);
+            }
+            rest = &after[end + close.len_utf8()..];
+        }
+    }
+    None
+}
+
+fn warning_rule_module(msg: &str) -> Option<&str> {
+    let prefix = msg.split_once('：')?.0;
+    prefix.strip_suffix("/.apifox-helper.properties")
+}
+
+fn warning_applies_to_selection(
+    msg: &str,
+    selected_files: &std::collections::BTreeSet<&str>,
+    selected_modules: &std::collections::BTreeSet<&str>,
+) -> bool {
+    if let Some(file) = warning_file(msg) {
+        return selected_files.contains(file);
+    }
+    if let Some(module) = warning_rule_module(msg) {
+        return selected_modules.contains(module);
+    }
+    true
 }
 register_plugin!(ApifoxHelper, views, endpoints, providers);
 
@@ -2467,5 +2533,87 @@ mod tests {
             prepare_upload_confirmation(&h.invocation(), &single_export).unwrap();
         assert!(single_body.contains("目标模块映射："), "{single_body}");
         assert!(!single_body.contains("分 1 批"), "{single_body}");
+    }
+
+    #[test]
+    fn syntax_error_in_unrelated_file_does_not_break_clean_endpoints_or_partial_upload() {
+        let h = openidea_plugin::mock::MockHost::install().with_capabilities(&[
+            "project.read",
+            "editor.read",
+            "storage",
+        ]);
+        h.add_file(
+            "src/GoodController.java",
+            "package demo;\n@RestController\npublic class GoodController {\n    @GetMapping(\"/ok\") public String ok() { return \"ok\"; }\n}\n",
+        );
+        h.add_file(
+            "src/OtherGoodController.java",
+            "package demo;\n@RestController\npublic class OtherGoodController {\n    @GetMapping(\"/other\") public String other() { return \"other\"; }\n}\n",
+        );
+        h.add_file(
+            "src/BrokenWip.java",
+            "package demo;\npublic class BrokenWip {",
+        );
+        h.add_file(
+            "src/BrokenRouteController.java",
+            "package demo;\n@RestController\npublic class BrokenRouteController {\n    @GetMapping(UNKNOWN_CONST) public String bad() { return \"\"; }\n}\n",
+        );
+        host::storage::set(
+            "config:/project",
+            &serde_json::to_string(&Config {
+                project_id: "123".into(),
+                ..Default::default()
+            })
+            .unwrap(),
+        )
+        .unwrap();
+
+        // Full project scan still succeeds and surfaces file-scoped diagnostics.
+        let export =
+            scan(&h.invocation(), "project").expect("project scan should isolate broken files");
+        assert_eq!(export.endpoints.len(), 2);
+        assert!(
+            export
+                .warnings
+                .iter()
+                .any(|w| w.contains("src/BrokenWip.java")),
+            "expected syntax warning for BrokenWip.java, got {:?}",
+            export.warnings
+        );
+        assert!(
+            export
+                .warnings
+                .iter()
+                .any(|w| w.contains("src/BrokenRouteController.java")),
+            "expected route warning for BrokenRouteController.java, got {:?}",
+            export.warnings
+        );
+
+        // Selecting only a clean endpoint in the sidebar drops unrelated file warnings and allows upload.
+        let good_id = export
+            .endpoints
+            .iter()
+            .find(|ep| ep.file == "src/GoodController.java")
+            .unwrap()
+            .operation["operationId"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        let filtered = filter_export(export, &[good_id]).unwrap();
+        assert!(
+            filtered.warnings.is_empty(),
+            "unrelated warnings should be filtered out: {:?}",
+            filtered.warnings
+        );
+        prepare_upload_confirmation(&h.invocation(), &filtered)
+            .expect("clean endpoint upload should not be blocked by unrelated files");
+
+        // Selection scan on the clean file also succeeds cleanly.
+        h.select_paths(&["src/GoodController.java"]);
+        let selected = scan(&h.invocation(), "selection").unwrap();
+        assert_eq!(selected.endpoints.len(), 1);
+        assert!(selected.warnings.is_empty(), "{:?}", selected.warnings);
+        prepare_upload_confirmation(&h.invocation(), &selected)
+            .expect("selection upload on clean file should succeed");
     }
 }
