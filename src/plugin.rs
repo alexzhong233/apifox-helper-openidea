@@ -4183,4 +4183,152 @@ mod tests {
                 .expect("selection scan for Controllers.kt should not be blocked by utility ApiController.kt");
         }
     }
+
+    #[test]
+    fn concrete_binding_matching_generic_parameter_name_resolves_concrete_model() {
+        let h = openidea_plugin::mock::MockHost::install().with_capabilities(&[
+            "project.read",
+            "editor.read",
+            "storage",
+        ]);
+        h.add_file("src/Item.java", "public class Item { public String id; }\n");
+        h.add_file(
+            "src/Page.java",
+            "public class Page<Item> { public Item value; }\n",
+        );
+        h.add_file(
+            "src/Base.java",
+            "public class Base<Item> {\n    @GetMapping(\"/base-item\") public Item baseItem() { return null; }\n}\n",
+        );
+        h.add_file(
+            "src/Ctrl.java",
+            "@RestController\n@RequestMapping(\"/api\")\npublic class Ctrl extends Base<Item> {\n    @GetMapping(\"/page\") public Page<Item> page() { return null; }\n}\n",
+        );
+        h.add_file("src/other/T.java", "package other;\npublic class T {\n");
+        h.add_file(
+            "src/GenericCtrl.java",
+            "@RestController\n@RequestMapping(\"/generic\")\npublic class GenericCtrl<T> {\n    @GetMapping(\"/page\") public Page<T> page() { return null; }\n}\n",
+        );
+        host::storage::set(
+            "config:/project",
+            &serde_json::to_string(&Config {
+                project_id: "123".into(),
+                ..Default::default()
+            })
+            .unwrap(),
+        )
+        .unwrap();
+
+        let export = scan(&h.invocation(), "project").unwrap();
+        let ctrl_ids: Vec<String> = export
+            .endpoints
+            .iter()
+            .filter(|ep| ep.file == "src/Ctrl.java")
+            .map(|ep| ep.operation["operationId"].as_str().unwrap().to_owned())
+            .collect();
+        assert_eq!(ctrl_ids.len(), 2);
+
+        let ctrl_filtered = filter_export(export.clone(), &ctrl_ids).unwrap();
+        assert!(
+            ctrl_filtered.warnings.is_empty(),
+            "Ctrl should have no warnings: {:?}",
+            ctrl_filtered.warnings
+        );
+        prepare_upload_confirmation(&h.invocation(), &ctrl_filtered)
+            .expect("Ctrl should pass syntax gate");
+
+        let schemas = ctrl_filtered.document["components"]["schemas"]
+            .as_object()
+            .expect("components.schemas should be an object");
+        let item_schema = schemas.get("Item").expect("Item schema should exist");
+        assert_eq!(item_schema["properties"]["id"]["type"], "string");
+        let page_schema = schemas
+            .get("PageItem")
+            .expect("PageItem schema should exist");
+        let value_prop = &page_schema["properties"]["value"];
+        assert_eq!(
+            value_prop["$ref"]
+                .as_str()
+                .or_else(|| value_prop["allOf"][0]["$ref"].as_str()),
+            Some("#/components/schemas/Item"),
+            "Page<Item>.value should reference Item: {page_schema:?}"
+        );
+
+        let generic_id = export
+            .endpoints
+            .iter()
+            .find(|ep| ep.file == "src/GenericCtrl.java")
+            .unwrap()
+            .operation["operationId"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        let generic_filtered = filter_export(export, &[generic_id]).unwrap();
+        assert!(
+            !generic_filtered
+                .warnings
+                .iter()
+                .any(|w| w.contains("src/other/T.java")),
+            "GenericCtrl returning Page<T> should not match unrelated other/T.java: {:?}",
+            generic_filtered.warnings
+        );
+    }
+
+    #[test]
+    fn broken_nested_class_sharing_wildcard_imported_simple_name_does_not_block_clean_controller() {
+        let h = openidea_plugin::mock::MockHost::install().with_capabilities(&[
+            "project.read",
+            "editor.read",
+            "storage",
+        ]);
+        h.add_file(
+            "src/api/Other.java",
+            "package api;\npublic class Other {\n    public static class UserDto {\n        public Long id;\n    }\n    public void unfinished(\n",
+        );
+        h.add_file(
+            "src/model/UserDto.java",
+            "package model;\npublic class UserDto { public Long id; }\n",
+        );
+        h.add_file(
+            "src/api/Controller.java",
+            "package api;\nimport model.*;\n@RestController\n@RequestMapping(\"/api\")\npublic class Controller {\n    @GetMapping(\"/user\") public UserDto getUser() { return null; }\n}\n",
+        );
+        host::storage::set(
+            "config:/project",
+            &serde_json::to_string(&Config {
+                project_id: "123".into(),
+                ..Default::default()
+            })
+            .unwrap(),
+        )
+        .unwrap();
+
+        let export = scan(&h.invocation(), "project").unwrap();
+        let id = export
+            .endpoints
+            .iter()
+            .find(|ep| ep.file == "src/api/Controller.java")
+            .unwrap()
+            .operation["operationId"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+
+        let filtered = filter_export(export, &[id]).unwrap();
+        assert!(filtered.warnings.is_empty(), "{:?}", filtered.warnings);
+        prepare_upload_confirmation(&h.invocation(), &filtered)
+            .expect("Controller importing model.* should not be blocked by api.Other.UserDto");
+        let schemas = filtered.document["components"]["schemas"]
+            .as_object()
+            .expect("components.schemas should be an object");
+        let user_dto = schemas.get("UserDto").expect("UserDto schema should exist");
+        assert_eq!(user_dto["properties"]["id"]["type"], "integer");
+
+        h.select_paths(&["src/api/Controller.java"]);
+        let selected = scan(&h.invocation(), "selection").unwrap();
+        assert_eq!(selected.endpoints.len(), 1);
+        assert!(selected.warnings.is_empty(), "{:?}", selected.warnings);
+        prepare_upload_confirmation(&h.invocation(), &selected)
+            .expect("selection scan on Controller should not be blocked by api.Other.UserDto");
+    }
 }

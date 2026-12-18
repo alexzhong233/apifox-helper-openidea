@@ -1073,25 +1073,25 @@ struct EffectiveMethod<'a> {
     unbound_type_params: BTreeSet<String>,
 }
 
+fn collect_type_vars(ty: &Type, out: &mut BTreeSet<String>) {
+    if ty.is_type_var {
+        out.insert(ty.name.clone());
+    }
+    for arg in &ty.args {
+        collect_type_vars(arg, out);
+    }
+}
+
 fn collect_substituted_type_params(
     ty: &Type,
     bindings: &BTreeMap<String, Type>,
-    c: &Class,
-    index: &ClassIndex,
     out: &mut BTreeSet<String>,
 ) {
     if let Some(subst) = crate::schema::lookup_binding(bindings, &ty.name) {
-        if index.is_type_param(&subst.name, c) {
-            out.insert(subst.name.clone());
-        }
-        for arg in &subst.args {
-            if index.is_type_param(&arg.name, c) {
-                out.insert(arg.name.clone());
-            }
-        }
+        collect_type_vars(subst, out);
     }
     for arg in &ty.args {
-        collect_substituted_type_params(arg, bindings, c, index, out);
+        collect_substituted_type_params(arg, bindings, out);
     }
 }
 
@@ -1118,6 +1118,7 @@ fn bound_type_with_broken(
     if index.is_type_param(&ty.name, ctx) {
         return Type {
             name: ty.name.clone(),
+            is_type_var: true,
             args: ty
                 .args
                 .iter()
@@ -1294,13 +1295,16 @@ fn effective_controller_with_broken<'a>(
 
     let mut methods = Vec::new();
     let mut signatures = BTreeSet::new();
+    let own_type_params = index.collect_type_params(c);
     for m in &c.methods {
+        let mut method_type_params = own_type_params.clone();
+        method_type_params.extend(m.generics.iter().cloned());
         if ancestors.is_empty() {
             methods.push(EffectiveMethod {
                 method: m.clone(),
                 is_inherited: false,
                 owner: c,
-                unbound_type_params: m.generics.iter().cloned().collect(),
+                unbound_type_params: method_type_params,
             });
             continue;
         }
@@ -1328,7 +1332,7 @@ fn effective_controller_with_broken<'a>(
             method: merged,
             is_inherited: false,
             owner,
-            unbound_type_params: m.generics.iter().cloned().collect(),
+            unbound_type_params: method_type_params,
         });
     }
     for (parent, bindings) in &ancestors {
@@ -1340,19 +1344,20 @@ fn effective_controller_with_broken<'a>(
                 continue;
             }
             let mut unbound_type_params: BTreeSet<String> = pm.generics.iter().cloned().collect();
+            for g in index.collect_type_params(parent) {
+                if crate::schema::lookup_binding(bindings, &g).is_none() {
+                    unbound_type_params.insert(g);
+                }
+            }
             collect_substituted_type_params(
                 &Type::parse(&pm.ty),
                 bindings,
-                c,
-                index,
                 &mut unbound_type_params,
             );
             for p in &pm.params {
                 collect_substituted_type_params(
                     &Type::parse(&p.ty),
                     bindings,
-                    c,
-                    index,
                     &mut unbound_type_params,
                 );
             }

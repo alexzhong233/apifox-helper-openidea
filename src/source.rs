@@ -129,6 +129,7 @@ pub struct BrokenSource {
     pub simple_names: BTreeSet<String>,
     pub qualified_names: BTreeSet<String>,
     pub hint_qualified_names: BTreeSet<String>,
+    pub recovery_qualified_names: BTreeSet<String>,
 }
 impl Class {
     pub fn qualified(&self) -> String {
@@ -1953,6 +1954,7 @@ pub fn broken_source_summary(path: &str, source: &str, warning: String) -> Broke
     let mut simple_names = BTreeSet::new();
     let mut qualified_names = BTreeSet::new();
     let mut hint_qualified_names = BTreeSet::new();
+    let mut recovery_qualified_names = BTreeSet::new();
     let mut depth = 0usize;
     let mut enclosing: Vec<(String, usize)> = Vec::new();
     let mut pending_type: Option<String> = None;
@@ -1967,32 +1969,39 @@ pub fn broken_source_summary(path: &str, source: &str, warning: String) -> Broke
                 let next = t(&ts, idx + 1);
                 if is_type_decl_name(next, kotlin) {
                     let unescaped = next.replace('`', "");
-                    simple_names.insert(next.to_string());
-                    if unescaped != next {
-                        simple_names.insert(unescaped.clone());
+                    if enclosing.is_empty() {
+                        simple_names.insert(next.to_string());
+                        if unescaped != next {
+                            simple_names.insert(unescaped.clone());
+                        }
                     }
                     for start in 0..=enclosing.len() {
                         let mut parts: Vec<&str> =
                             enclosing[start..].iter().map(|(n, _)| n.as_str()).collect();
                         parts.push(next);
                         let nested = parts.join(".");
-                        if nested != next {
-                            simple_names.insert(nested.clone());
-                        }
-                        if package.is_empty() {
-                            qualified_names.insert(nested.clone());
+                        let target_qualified = if start == 0 {
+                            if nested != next {
+                                simple_names.insert(nested.clone());
+                            }
+                            &mut qualified_names
                         } else {
-                            qualified_names.insert(format!("{package}.{nested}"));
+                            &mut recovery_qualified_names
+                        };
+                        if package.is_empty() {
+                            target_qualified.insert(nested.clone());
+                        } else {
+                            target_qualified.insert(format!("{package}.{nested}"));
                         }
                         if nested.contains('`') {
                             let nested_unescaped = nested.replace('`', "");
-                            if nested_unescaped != unescaped {
+                            if start == 0 && nested_unescaped != unescaped {
                                 simple_names.insert(nested_unescaped.clone());
                             }
                             if package.is_empty() {
-                                qualified_names.insert(nested_unescaped);
+                                target_qualified.insert(nested_unescaped);
                             } else {
-                                qualified_names.insert(format!("{package}.{nested_unescaped}"));
+                                target_qualified.insert(format!("{package}.{nested_unescaped}"));
                             }
                         }
                     }
@@ -2070,5 +2079,6 @@ pub fn broken_source_summary(path: &str, source: &str, warning: String) -> Broke
         simple_names,
         qualified_names,
         hint_qualified_names,
+        recovery_qualified_names,
     }
 }

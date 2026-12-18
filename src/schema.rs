@@ -64,6 +64,7 @@ pub struct Type {
     pub args: Vec<Type>,
     pub array: u32,
     pub nullable: bool,
+    pub(crate) is_type_var: bool,
 }
 impl Type {
     pub fn parse(s: &str) -> Self {
@@ -107,6 +108,7 @@ impl Type {
             args,
             array,
             nullable,
+            is_type_var: false,
         }
     }
     pub fn simple(&self) -> &str {
@@ -140,6 +142,28 @@ impl Type {
         }
         Self {
             args: self.args.iter().map(|a| a.substitute(bindings)).collect(),
+            ..self.clone()
+        }
+    }
+    pub(crate) fn substitute_in_scope(
+        &self,
+        bindings: &BTreeMap<String, Type>,
+        ctx: &Class,
+        index: &ClassIndex,
+    ) -> Self {
+        if let Some(t) = lookup_binding(bindings, &self.name) {
+            let mut t = t.clone();
+            t.array += self.array;
+            t.nullable |= self.nullable;
+            return t;
+        }
+        Self {
+            is_type_var: self.is_type_var || index.is_type_param(&self.name, ctx),
+            args: self
+                .args
+                .iter()
+                .map(|a| a.substitute_in_scope(bindings, ctx, index))
+                .collect(),
             ..self.clone()
         }
     }
@@ -216,7 +240,7 @@ impl<'a> ClassIndex<'a> {
         if let Some(c) = self.get_qualified(q) {
             return self.resolve_found_or_broken(c);
         }
-        let broken = self.broken_for_qualified(q);
+        let broken = self.broken_for_qualified(q, true);
         if !broken.is_empty() {
             return ResolveOutcome::Broken {
                 warnings: broken,
@@ -235,14 +259,21 @@ impl<'a> ClassIndex<'a> {
             .is_some_and(|c| !c.is_external)
     }
 
-    fn broken_matches_qualified(&self, broken: &source::BrokenSource, qualified: &str) -> bool {
+    fn broken_matches_qualified(
+        &self,
+        broken: &source::BrokenSource,
+        qualified: &str,
+        allow_recovery: bool,
+    ) -> bool {
         let mut candidate = qualified;
         loop {
             if broken.qualified_names.contains(candidate) {
                 return true;
             }
             if !self.has_workspace_qualified(candidate) {
-                if broken.hint_qualified_names.contains(candidate) {
+                if broken.hint_qualified_names.contains(candidate)
+                    || (allow_recovery && broken.recovery_qualified_names.contains(candidate))
+                {
                     return true;
                 }
                 if broken.package.is_empty() {
@@ -270,13 +301,13 @@ impl<'a> ClassIndex<'a> {
         false
     }
 
-    fn broken_for_qualified(&self, qualified: &str) -> Vec<String> {
+    fn broken_for_qualified(&self, qualified: &str, allow_recovery: bool) -> Vec<String> {
         if self.broken_sources.is_empty() || qualified.is_empty() {
             return Vec::new();
         }
         self.broken_sources
             .iter()
-            .filter(|b| self.broken_matches_qualified(b, qualified))
+            .filter(|b| self.broken_matches_qualified(b, qualified, allow_recovery))
             .map(|b| b.warning.clone())
             .collect::<BTreeSet<_>>()
             .into_iter()
@@ -286,7 +317,7 @@ impl<'a> ClassIndex<'a> {
     fn resolve_found_or_broken(&self, c: &'a Class) -> ResolveOutcome<'a> {
         if c.is_external {
             let qualified = c.qualified();
-            let warnings = self.broken_for_qualified(&qualified);
+            let warnings = self.broken_for_qualified(&qualified, true);
             if !warnings.is_empty() {
                 return ResolveOutcome::Broken {
                     warnings,
@@ -322,7 +353,9 @@ impl<'a> ClassIndex<'a> {
             }
             buf.push('.');
             buf.push_str(name);
-            if self.get_qualified(&buf).is_some() || !self.broken_for_qualified(&buf).is_empty() {
+            if self.get_qualified(&buf).is_some()
+                || !self.broken_for_qualified(&buf, false).is_empty()
+            {
                 return false;
             }
             match enclosing.rsplit_once('.') {
@@ -333,20 +366,40 @@ impl<'a> ClassIndex<'a> {
         false
     }
 
+    pub(crate) fn collect_type_params(&self, ctx: &Class) -> BTreeSet<String> {
+        let mut params: BTreeSet<String> = ctx.generics.iter().cloned().collect();
+        let mut buf = String::new();
+        let mut enclosing = ctx.name.as_str();
+        while let Some((parent, _)) = enclosing.rsplit_once('.') {
+            enclosing = parent;
+            buf.clear();
+            if !ctx.package.is_empty() {
+                buf.push_str(&ctx.package);
+                buf.push('.');
+            }
+            buf.push_str(enclosing);
+            if let Some(outer) = self.get_qualified(&buf) {
+                for g in &outer.generics {
+                    if self.is_type_param(g, ctx) {
+                        params.insert(g.clone());
+                    }
+                }
+            }
+        }
+        params
+    }
+
     pub(crate) fn resolve(
         &self,
         name: &str,
         ctx: &Class,
         respect_external: bool,
     ) -> ResolveOutcome<'a> {
-        if !name.contains('.') && ctx.generics.iter().any(|g| same_type_param(g, name)) {
-            return ResolveOutcome::Missing;
-        }
         if name.contains('.') {
             if let Some(c) = self.get_qualified(name) {
                 return self.resolve_found_or_broken(c);
             }
-            let broken = self.broken_for_qualified(name);
+            let broken = self.broken_for_qualified(name, true);
             if !broken.is_empty() {
                 return ResolveOutcome::Broken {
                     warnings: broken,
@@ -360,7 +413,7 @@ impl<'a> ClassIndex<'a> {
                         if let Some(c) = self.get_qualified(&candidate) {
                             return self.resolve_found_or_broken(c);
                         }
-                        let broken = self.broken_for_qualified(&candidate);
+                        let broken = self.broken_for_qualified(&candidate, true);
                         if !broken.is_empty() {
                             return ResolveOutcome::Broken {
                                 warnings: broken,
@@ -392,8 +445,8 @@ impl<'a> ClassIndex<'a> {
                         .broken_sources
                         .iter()
                         .filter(|b| {
-                            self.broken_matches_qualified(b, &candidate)
-                                || self.broken_matches_qualified(b, imp)
+                            self.broken_matches_qualified(b, &candidate, true)
+                                || self.broken_matches_qualified(b, imp, true)
                         })
                         .map(|b| b.warning.clone())
                         .collect::<BTreeSet<_>>()
@@ -417,20 +470,12 @@ impl<'a> ClassIndex<'a> {
                 buf.push('.');
             }
             buf.push_str(enclosing);
-            if !name.contains('.')
-                && enclosing != ctx.name
-                && self
-                    .get_qualified(&buf)
-                    .is_some_and(|outer| outer.generics.iter().any(|g| same_type_param(g, name)))
-            {
-                return ResolveOutcome::Missing;
-            }
             buf.push('.');
             buf.push_str(name);
             if let Some(c) = self.get_qualified(&buf) {
                 return self.resolve_found_or_broken(c);
             }
-            let broken = self.broken_for_qualified(&buf);
+            let broken = self.broken_for_qualified(&buf, false);
             if !broken.is_empty() {
                 return ResolveOutcome::Broken {
                     warnings: broken,
@@ -456,7 +501,7 @@ impl<'a> ClassIndex<'a> {
                 if let Some(c) = self.get_qualified(w) {
                     self.resolve_found_or_broken(c)
                 } else {
-                    let broken = self.broken_for_qualified(w);
+                    let broken = self.broken_for_qualified(w, true);
                     if !broken.is_empty() {
                         ResolveOutcome::Broken {
                             warnings: broken,
@@ -482,12 +527,7 @@ impl<'a> ClassIndex<'a> {
         let broken_same_pkg: Vec<String> = self
             .broken_sources
             .iter()
-            .filter(|b| {
-                self.broken_matches_qualified(b, &buf)
-                    || (!ctx.package.is_empty()
-                        && b.package == ctx.package
-                        && b.simple_names.contains(name))
-            })
+            .filter(|b| self.broken_matches_qualified(b, &buf, false))
             .map(|b| b.warning.clone())
             .collect::<BTreeSet<_>>()
             .into_iter()
@@ -517,11 +557,7 @@ impl<'a> ClassIndex<'a> {
                 wildcard.insert(buf.clone());
             }
             for b in self.broken_sources {
-                if self.broken_matches_qualified(b, &buf)
-                    || (!self.has_workspace_qualified(&buf)
-                        && b.package == p
-                        && b.simple_names.contains(name))
-                {
+                if self.broken_matches_qualified(b, &buf, false) {
                     broken_wildcard.insert(b.warning.clone());
                     if broken_wildcard_qualified.is_none() {
                         broken_wildcard_qualified = Some(buf.clone());
@@ -549,6 +585,42 @@ impl<'a> ClassIndex<'a> {
             return ResolveOutcome::Missing;
         }
         if !is_implicit_builtin_type(name) {
+            let mut broken_recovery = BTreeSet::new();
+            let mut broken_recovery_qualified = None;
+            if !ctx.package.is_empty() {
+                buf.clear();
+                buf.push_str(&ctx.package);
+                buf.push('.');
+                buf.push_str(name);
+                for b in self.broken_sources {
+                    if self.broken_matches_qualified(b, &buf, true) {
+                        broken_recovery.insert(b.warning.clone());
+                        if broken_recovery_qualified.is_none() {
+                            broken_recovery_qualified = Some(buf.clone());
+                        }
+                    }
+                }
+            }
+            for p in ctx.imports.iter().filter_map(|i| i.strip_suffix(".*")) {
+                buf.clear();
+                buf.push_str(p);
+                buf.push('.');
+                buf.push_str(name);
+                for b in self.broken_sources {
+                    if self.broken_matches_qualified(b, &buf, true) {
+                        broken_recovery.insert(b.warning.clone());
+                        if broken_recovery_qualified.is_none() {
+                            broken_recovery_qualified = Some(buf.clone());
+                        }
+                    }
+                }
+            }
+            if !broken_recovery.is_empty() {
+                return ResolveOutcome::Broken {
+                    warnings: broken_recovery.into_iter().collect(),
+                    qualified: broken_recovery_qualified,
+                };
+            }
             let mut broken_simple = BTreeSet::new();
             let mut broken_simple_qualified = None;
             for b in self.broken_sources {
@@ -796,14 +868,14 @@ impl<'a> Schemas<'a> {
         }
     }
     fn canonical(&mut self, ty: &Type, ctx: &Class) -> Type {
-        let name = if (self.active_stack.is_empty()
-            && !ty.name.contains('.')
-            && self
-                .op_type_params
-                .iter()
-                .any(|g| same_type_param(g, &ty.name)))
-            || self.index.is_type_param(&ty.name, ctx)
-        {
+        let is_var = ty.is_type_var
+            || (self.active_stack.is_empty()
+                && !ty.name.contains('.')
+                && self
+                    .op_type_params
+                    .iter()
+                    .any(|g| same_type_param(g, &ty.name)));
+        let name = if is_var {
             ty.name.clone()
         } else {
             match self.index.resolve(&ty.name, ctx, true) {
@@ -831,6 +903,7 @@ impl<'a> Schemas<'a> {
         };
         Type {
             name,
+            is_type_var: is_var,
             args: ty.args.iter().map(|t| self.canonical(t, ctx)).collect(),
             ..ty.clone()
         }
@@ -1082,10 +1155,18 @@ impl<'a> Schemas<'a> {
             }
             _ => (),
         }
-        let class = self.resolve(&ty.name, ctx);
-        let name = class
-            .map(Class::qualified)
-            .unwrap_or_else(|| Self::external_name(&ty.name, ctx));
+        let class = if ty.is_type_var {
+            None
+        } else {
+            self.resolve(&ty.name, ctx)
+        };
+        let name = if ty.is_type_var {
+            ty.name.clone()
+        } else {
+            class
+                .map(Class::qualified)
+                .unwrap_or_else(|| Self::external_name(&ty.name, ctx))
+        };
         if (class.is_none() || name.contains('.'))
             && let Some(format) = temporal_format(&name)
         {
@@ -1478,7 +1559,7 @@ impl<'a> Schemas<'a> {
         }
         self.warn_model_rules(class);
         for base in &class.bases {
-            let ty = Type::parse(base).substitute(bindings);
+            let ty = Type::parse(base).substitute_in_scope(bindings, class, &self.index);
             if matches!(
                 ty.simple(),
                 "Serializable"
@@ -1555,7 +1636,7 @@ impl<'a> Schemas<'a> {
             if ignored_props.contains(&f.name) || ignored_props.contains(&name) {
                 continue;
             }
-            let ty = Type::parse(&f.ty).substitute(bindings);
+            let ty = Type::parse(&f.ty).substitute_in_scope(bindings, class, &self.index);
             let base = self.schema(&ty, class);
             let mut schema = if base.get("$ref").is_some() {
                 json!({"allOf":[base]})
