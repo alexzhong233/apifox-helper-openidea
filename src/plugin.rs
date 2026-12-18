@@ -4839,8 +4839,12 @@ mod tests {
             "package config;\nimport cn.hutool.core.lang.tree.TreeNodeConfig;\npublic class WipTreeConfig {\n    static { TreeNodeConfig.DEFAULT_CONFIG.setIdKey(\"draftId\"); }\n",
         );
         h.add_file(
+            "src/dto/SimpleDto.java",
+            "package dto;\npublic class SimpleDto { public String name; }\n",
+        );
+        h.add_file(
             "src/api/TreeController.java",
-            "package api;\nimport cn.hutool.core.lang.tree.Tree;\n@RestController\n@RequestMapping(\"/api\")\npublic class TreeController {\n    @GetMapping(\"/ping\") public String ping() { return \"ok\"; }\n    @GetMapping(\"/tree\") public Tree<Long> tree() { return null; }\n}\n",
+            "package api;\nimport cn.hutool.core.lang.tree.Tree;\nimport dto.SimpleDto;\n@RestController\n@RequestMapping(\"/api\")\npublic class TreeController {\n    @GetMapping(\"/ping\") public String ping() { return \"ok\"; }\n    @GetMapping(\"/dto\") public SimpleDto dto() { return null; }\n    @GetMapping(\"/tree\") public Tree<Long> tree() { return null; }\n}\n",
         );
         host::storage::set(
             "config:/project",
@@ -4857,6 +4861,15 @@ mod tests {
             .endpoints
             .iter()
             .find(|ep| ep.path == "/api/ping")
+            .unwrap()
+            .operation["operationId"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        let dto_id = export
+            .endpoints
+            .iter()
+            .find(|ep| ep.path == "/api/dto")
             .unwrap()
             .operation["operationId"]
             .as_str()
@@ -4880,6 +4893,15 @@ mod tests {
         );
         prepare_upload_confirmation(&h.invocation(), &ping_filtered)
             .expect("/api/ping should not be blocked by WipTreeConfig.java");
+
+        let dto_filtered = filter_export(export.clone(), &[dto_id]).unwrap();
+        assert!(
+            dto_filtered.warnings.is_empty(),
+            "ordinary DTO endpoint should not receive Tree config warning: {:?}",
+            dto_filtered.warnings
+        );
+        prepare_upload_confirmation(&h.invocation(), &dto_filtered)
+            .expect("/api/dto should not be blocked by WipTreeConfig.java");
 
         let tree_filtered = filter_export(export, &[tree_id]).unwrap();
         assert!(
@@ -4905,5 +4927,62 @@ mod tests {
             "WipTreeConfig should not corrupt clean Tree id key: {:?}",
             tree_filtered.document["components"]["schemas"][tree_ref]
         );
+    }
+
+    #[test]
+    fn inherited_route_constant_resolves_in_declaring_base_before_broken_subclass_type() {
+        let h = openidea_plugin::mock::MockHost::install().with_capabilities(&[
+            "project.read",
+            "editor.read",
+            "storage",
+        ]);
+        h.add_file(
+            "src/routing/Routes.java",
+            "package routing;\npublic class Routes {\n    public static final String BASE = \"/base\";\n    public static final String SUB = \"/sub\";\n}\n",
+        );
+        h.add_file(
+            "src/common/Base.java",
+            "package common;\nimport routing.Routes;\n@RequestMapping(Routes.BASE)\npublic class Base {\n    @GetMapping(Routes.SUB) public String item() { return \"ok\"; }\n}\n",
+        );
+        h.add_file(
+            "src/api/Routes.java",
+            "package api;\npublic class Routes {\n",
+        );
+        h.add_file(
+            "src/api/Controller.java",
+            "package api;\nimport common.Base;\n@RestController\npublic class Controller extends Base {}\n",
+        );
+        host::storage::set(
+            "config:/project",
+            &serde_json::to_string(&Config {
+                project_id: "123".into(),
+                ..Default::default()
+            })
+            .unwrap(),
+        )
+        .unwrap();
+
+        let export = scan(&h.invocation(), "project").unwrap();
+        let ep = export
+            .endpoints
+            .iter()
+            .find(|ep| ep.file == "src/api/Controller.java")
+            .expect("inherited endpoint should be exported");
+        assert_eq!(ep.path, "/base/sub");
+        let id = ep.operation["operationId"].as_str().unwrap().to_owned();
+
+        let filtered = filter_export(export, &[id]).unwrap();
+        assert!(filtered.warnings.is_empty(), "{:?}", filtered.warnings);
+        prepare_upload_confirmation(&h.invocation(), &filtered).expect(
+            "inherited route constant should not be vetoed by unrelated broken api/Routes.java",
+        );
+
+        h.select_paths(&["src/api/Controller.java"]);
+        let selected = scan(&h.invocation(), "selection").unwrap();
+        assert_eq!(selected.endpoints.len(), 1);
+        assert_eq!(selected.endpoints[0].path, "/base/sub");
+        assert!(selected.warnings.is_empty(), "{:?}", selected.warnings);
+        prepare_upload_confirmation(&h.invocation(), &selected)
+            .expect("selection scan on inherited controller should pass");
     }
 }

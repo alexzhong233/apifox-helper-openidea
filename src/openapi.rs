@@ -1076,6 +1076,7 @@ struct EffectiveMethod<'a> {
     method: Method,
     is_inherited: bool,
     owner: &'a Class,
+    mapping_owner: &'a Class,
     return_type: Type,
     param_types: Vec<Type>,
 }
@@ -1310,7 +1311,7 @@ fn effective_controller_with_broken<'a>(
         } else if let Some((parent, _)) = ancestors.iter().find(|(p, _)| {
             mappings(&p.annotations).is_some() || annotation(&p.annotations, "Path").is_some()
         }) {
-            (path_of(&parent.annotations), vec![c, *parent])
+            (path_of(&parent.annotations), vec![*parent, c])
         } else {
             (vec![String::new()], vec![c])
         };
@@ -1342,11 +1343,14 @@ fn effective_controller_with_broken<'a>(
                 method: m.clone(),
                 is_inherited: false,
                 owner: c,
+                mapping_owner: c,
                 return_type,
                 param_types,
             });
             continue;
         }
+        let has_own_mapping =
+            mappings(&m.annotations).is_some() || annotation(&m.annotations, "Path").is_some();
         let mut merged = m.clone();
         let mut owner = c;
         let key = method_key(m, c, index, &BTreeMap::new());
@@ -1387,6 +1391,7 @@ fn effective_controller_with_broken<'a>(
             method: merged,
             is_inherited: false,
             owner,
+            mapping_owner: if has_own_mapping { c } else { owner },
             return_type,
             param_types,
         });
@@ -1419,6 +1424,7 @@ fn effective_controller_with_broken<'a>(
                 method: inherited,
                 is_inherited: true,
                 owner: parent,
+                mapping_owner: parent,
                 return_type,
                 param_types,
             });
@@ -1527,10 +1533,14 @@ pub fn list_endpoints(
             if let Some(p) = annotation(&m.annotations, "Path") {
                 method_paths = route_values(p);
             }
-            let method_contexts: Vec<&Class> = if std::ptr::eq(em.owner, c) {
-                vec![c]
+            let method_contexts: Vec<&Class> = if std::ptr::eq(em.mapping_owner, c) {
+                if std::ptr::eq(em.owner, c) {
+                    vec![c]
+                } else {
+                    vec![c, em.owner]
+                }
             } else {
-                vec![c, em.owner]
+                vec![em.mapping_owner, c]
             };
             let declaration = if em.is_inherited { em.owner } else { c };
             for raw_base in &base_paths {
@@ -1774,10 +1784,14 @@ pub fn generate_with_diagnostics(
             if let Some(p) = annotation(&m.annotations, "Path") {
                 method_paths = route_values(p);
             }
-            let method_contexts: Vec<&Class> = if std::ptr::eq(em.owner, c) {
-                vec![c]
+            let method_contexts: Vec<&Class> = if std::ptr::eq(em.mapping_owner, c) {
+                if std::ptr::eq(em.owner, c) {
+                    vec![c]
+                } else {
+                    vec![c, em.owner]
+                }
             } else {
-                vec![c, em.owner]
+                vec![em.mapping_owner, c]
             };
             for raw_base in &base_paths {
                 for raw_path in &method_paths {
