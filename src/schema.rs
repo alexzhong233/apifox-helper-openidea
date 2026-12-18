@@ -133,6 +133,26 @@ impl Type {
             "[]".repeat(self.array as usize)
         )
     }
+    pub(crate) fn cache_signature(&self) -> String {
+        format!(
+            "{}{}{}{}",
+            if self.is_type_var { "$" } else { "" },
+            self.name,
+            if self.args.is_empty() {
+                String::new()
+            } else {
+                format!(
+                    "<{}>",
+                    self.args
+                        .iter()
+                        .map(Self::cache_signature)
+                        .collect::<Vec<_>>()
+                        .join(",")
+                )
+            },
+            "[]".repeat(self.array as usize)
+        )
+    }
     pub fn substitute(&self, bindings: &BTreeMap<String, Type>) -> Self {
         if let Some(t) = lookup_binding(bindings, &self.name) {
             let mut t = t.clone();
@@ -263,16 +283,16 @@ impl<'a> ClassIndex<'a> {
         &self,
         broken: &source::BrokenSource,
         qualified: &str,
-        allow_recovery: bool,
+        allow_inferred: bool,
     ) -> bool {
         let mut candidate = qualified;
         loop {
             if broken.qualified_names.contains(candidate) {
                 return true;
             }
-            if !self.has_workspace_qualified(candidate) {
+            if allow_inferred && !self.has_workspace_qualified(candidate) {
                 if broken.hint_qualified_names.contains(candidate)
-                    || (allow_recovery && broken.recovery_qualified_names.contains(candidate))
+                    || broken.recovery_qualified_names.contains(candidate)
                 {
                     return true;
                 }
@@ -301,13 +321,13 @@ impl<'a> ClassIndex<'a> {
         false
     }
 
-    fn broken_for_qualified(&self, qualified: &str, allow_recovery: bool) -> Vec<String> {
+    fn broken_for_qualified(&self, qualified: &str, allow_inferred: bool) -> Vec<String> {
         if self.broken_sources.is_empty() || qualified.is_empty() {
             return Vec::new();
         }
         self.broken_sources
             .iter()
-            .filter(|b| self.broken_matches_qualified(b, qualified, allow_recovery))
+            .filter(|b| self.broken_matches_qualified(b, qualified, allow_inferred))
             .map(|b| b.warning.clone())
             .collect::<BTreeSet<_>>()
             .into_iter()
@@ -587,17 +607,17 @@ impl<'a> ClassIndex<'a> {
         if !is_implicit_builtin_type(name) {
             let mut broken_recovery = BTreeSet::new();
             let mut broken_recovery_qualified = None;
+            buf.clear();
             if !ctx.package.is_empty() {
-                buf.clear();
                 buf.push_str(&ctx.package);
                 buf.push('.');
-                buf.push_str(name);
-                for b in self.broken_sources {
-                    if self.broken_matches_qualified(b, &buf, true) {
-                        broken_recovery.insert(b.warning.clone());
-                        if broken_recovery_qualified.is_none() {
-                            broken_recovery_qualified = Some(buf.clone());
-                        }
+            }
+            buf.push_str(name);
+            for b in self.broken_sources {
+                if self.broken_matches_qualified(b, &buf, true) {
+                    broken_recovery.insert(b.warning.clone());
+                    if broken_recovery_qualified.is_none() {
+                        broken_recovery_qualified = Some(buf.clone());
                     }
                 }
             }
@@ -1167,7 +1187,8 @@ impl<'a> Schemas<'a> {
                 .map(Class::qualified)
                 .unwrap_or_else(|| Self::external_name(&ty.name, ctx))
         };
-        if (class.is_none() || name.contains('.'))
+        if !ty.is_type_var
+            && (class.is_none() || name.contains('.'))
             && let Some(format) = temporal_format(&name)
         {
             let mut schema = json!({"type":"string"});
@@ -1194,7 +1215,7 @@ impl<'a> Schemas<'a> {
             args: ty.args.iter().map(|t| self.canonical(t, ctx)).collect(),
             ..ty.clone()
         };
-        let signature = resolved.signature();
+        let signature = resolved.cache_signature();
         // 完整签名只作内部标识；导出时统一映射为可读模型名。
         let key = component_key(&signature);
         self.types.insert(key.clone(), resolved.clone());
@@ -1512,7 +1533,7 @@ impl<'a> Schemas<'a> {
     fn hutool_tree(&mut self, ty: &Type, ctx: &Class) -> Value {
         let mut resolved = self.canonical(ty, ctx);
         resolved.name = "cn.hutool.core.lang.tree.Tree".into();
-        let key = component_key(&resolved.signature());
+        let key = component_key(&resolved.cache_signature());
         self.types.insert(key.clone(), resolved.clone());
         self.op_touched.insert(key.clone());
         if !self.components.contains_key(&key) && !self.active.contains(&key) {
@@ -1689,7 +1710,8 @@ impl<'a> Schemas<'a> {
                     .is_some_and(|types| types.len() == 1 && types.contains(&ty.signature()));
                 let collision = (counts[&base] > 1 && !own_class) || ambiguous(ty, &declared);
                 let name = if collision {
-                    let mut candidate = format!("{base}_{:016x}", signature_hash(&ty.signature()));
+                    let mut candidate =
+                        format!("{base}_{:016x}", signature_hash(&ty.cache_signature()));
                     while used.contains(&candidate) {
                         candidate.push('_');
                     }

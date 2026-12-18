@@ -4331,4 +4331,167 @@ mod tests {
         prepare_upload_confirmation(&h.invocation(), &selected)
             .expect("selection scan on Controller should not be blocked by api.Other.UserDto");
     }
+
+    #[test]
+    fn type_variable_schema_cache_does_not_collide_with_concrete_model_of_same_name() {
+        let h = openidea_plugin::mock::MockHost::install().with_capabilities(&[
+            "project.read",
+            "editor.read",
+            "storage",
+        ]);
+        h.add_file("src/Item.java", "public class Item { public String id; }\n");
+        h.add_file(
+            "src/Page.java",
+            "public class Page<T> { public T value; }\n",
+        );
+        h.add_file(
+            "src/AController.java",
+            "@RestController\n@RequestMapping(\"/a\")\npublic class AController<Item> {\n    @GetMapping(\"/page\") public Page<Item> page() { return null; }\n}\n",
+        );
+        h.add_file(
+            "src/BController.java",
+            "@RestController\n@RequestMapping(\"/b\")\npublic class BController {\n    @GetMapping(\"/page\") public Page<Item> page() { return null; }\n}\n",
+        );
+        host::storage::set(
+            "config:/project",
+            &serde_json::to_string(&Config {
+                project_id: "123".into(),
+                ..Default::default()
+            })
+            .unwrap(),
+        )
+        .unwrap();
+
+        let export = scan(&h.invocation(), "project").unwrap();
+        let b_id = export
+            .endpoints
+            .iter()
+            .find(|ep| ep.file == "src/BController.java")
+            .unwrap()
+            .operation["operationId"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        let b_filtered = filter_export(export, &[b_id]).unwrap();
+        assert!(b_filtered.warnings.is_empty(), "{:?}", b_filtered.warnings);
+        prepare_upload_confirmation(&h.invocation(), &b_filtered)
+            .expect("concrete BController should pass syntax gate");
+
+        let resp_ref = b_filtered.endpoints[0].operation["responses"]["200"]["content"]
+            ["application/json"]["schema"]["$ref"]
+            .as_str()
+            .expect("BController response should reference a Page schema");
+        let schema_key = resp_ref
+            .strip_prefix("#/components/schemas/")
+            .expect("schema $ref should point to #/components/schemas/");
+        let schemas = b_filtered.document["components"]["schemas"]
+            .as_object()
+            .expect("components.schemas should be an object");
+        let page_schema = schemas
+            .get(schema_key)
+            .unwrap_or_else(|| panic!("missing {schema_key}: {schemas:?}"));
+        let value_prop = &page_schema["properties"]["value"];
+        assert_eq!(
+            value_prop["$ref"]
+                .as_str()
+                .or_else(|| value_prop["allOf"][0]["$ref"].as_str()),
+            Some("#/components/schemas/Item"),
+            "concrete Page<Item>.value should expand Item instead of reusing AController's type-var schema: {page_schema:?}"
+        );
+        let item_schema = schemas.get("Item").expect("Item schema should exist");
+        assert_eq!(item_schema["properties"]["id"]["type"], "string");
+    }
+
+    #[test]
+    fn java_generic_parameter_named_out_or_in_is_preserved() {
+        let h = openidea_plugin::mock::MockHost::install().with_capabilities(&[
+            "project.read",
+            "editor.read",
+            "storage",
+        ]);
+        h.add_file(
+            "src/Box.java",
+            "public class Box<out> { public out value; }\n",
+        );
+        h.add_file(
+            "src/BoxController.java",
+            "@RestController\n@RequestMapping(\"/box\")\npublic class BoxController {\n    @GetMapping(\"/out\") public Box<String> getOut() { return null; }\n}\n",
+        );
+        host::storage::set(
+            "config:/project",
+            &serde_json::to_string(&Config {
+                project_id: "123".into(),
+                ..Default::default()
+            })
+            .unwrap(),
+        )
+        .unwrap();
+
+        let export = scan(&h.invocation(), "project").unwrap();
+        assert!(export.warnings.is_empty(), "{:?}", export.warnings);
+        let schemas = export.document["components"]["schemas"]
+            .as_object()
+            .expect("components.schemas should be an object");
+        let box_schema = schemas
+            .get("BoxString")
+            .expect("BoxString schema should exist");
+        assert_eq!(box_schema["properties"]["value"]["type"], "string");
+    }
+
+    #[test]
+    fn broken_kotlin_utility_filename_hint_does_not_block_wildcard_import() {
+        let h = openidea_plugin::mock::MockHost::install().with_capabilities(&[
+            "project.read",
+            "editor.read",
+            "storage",
+        ]);
+        h.add_file("src/api/UserDto.kt", "package api\nfun String.pretty() {\n");
+        h.add_file(
+            "src/model/UserDto.java",
+            "package model;\npublic class UserDto { public Long id; }\n",
+        );
+        h.add_file(
+            "src/api/Controller.java",
+            "package api;\nimport model.*;\n@RestController\n@RequestMapping(\"/api\")\npublic class Controller {\n    @GetMapping(\"/user\") public UserDto getUser() { return null; }\n}\n",
+        );
+        host::storage::set(
+            "config:/project",
+            &serde_json::to_string(&Config {
+                project_id: "123".into(),
+                ..Default::default()
+            })
+            .unwrap(),
+        )
+        .unwrap();
+
+        let export = scan(&h.invocation(), "project").unwrap();
+        let id = export
+            .endpoints
+            .iter()
+            .find(|ep| ep.file == "src/api/Controller.java")
+            .unwrap()
+            .operation["operationId"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+
+        let filtered = filter_export(export, &[id]).unwrap();
+        assert!(filtered.warnings.is_empty(), "{:?}", filtered.warnings);
+        prepare_upload_confirmation(&h.invocation(), &filtered).expect(
+            "Controller importing model.* should not be blocked by api/UserDto.kt utility hint",
+        );
+        let schemas = filtered.document["components"]["schemas"]
+            .as_object()
+            .expect("components.schemas should be an object");
+        let user_dto = schemas.get("UserDto").expect("UserDto schema should exist");
+        assert_eq!(user_dto["properties"]["id"]["type"], "integer");
+
+        h.select_paths(&["src/api/Controller.java"]);
+        let selected = scan(&h.invocation(), "selection").unwrap();
+        assert_eq!(selected.endpoints.len(), 1);
+        assert!(selected.warnings.is_empty(), "{:?}", selected.warnings);
+        prepare_upload_confirmation(&h.invocation(), &selected).expect(
+            "selection scan on Controller should not be blocked by api/UserDto.kt utility hint",
+        );
+    }
 }

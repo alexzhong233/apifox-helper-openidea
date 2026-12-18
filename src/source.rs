@@ -598,10 +598,14 @@ fn doc(s: &str) -> String {
         .trim()
         .to_string()
 }
-fn parse_generic_param_name(tokens: &[Token]) -> Option<String> {
+fn parse_generic_param_name(tokens: &[Token], kotlin: bool) -> Option<String> {
     let (_, _, mut i) = prefix(tokens, 0);
-    while matches!(t(tokens, i), "in" | "out" | "reified") {
-        i += 1;
+    if kotlin {
+        while matches!(t(tokens, i), "in" | "out" | "reified")
+            && !matches!(t(tokens, i + 1), "" | ":" | "," | ">")
+        {
+            i += 1;
+        }
     }
     let name = t(tokens, i);
     (!name.is_empty()).then(|| name.to_string())
@@ -1399,7 +1403,7 @@ fn parse_tokens(
             }
             c.generics = split(&ts[p + 1..e], ",")
                 .iter()
-                .filter_map(|v| parse_generic_param_name(v))
+                .filter_map(|v| parse_generic_param_name(v, kotlin))
                 .collect();
             p = e + 1;
         }
@@ -1654,7 +1658,7 @@ fn parse_tokens(
                     if ge < par {
                         method_generics = split(&ts[n + 2..ge], ",")
                             .iter()
-                            .filter_map(|v| parse_generic_param_name(v))
+                            .filter_map(|v| parse_generic_param_name(v, true))
                             .collect();
                     }
                 } else if !kotlin && t(ts, n) == "<" {
@@ -1662,7 +1666,7 @@ fn parse_tokens(
                     if ge < par {
                         method_generics = split(&ts[n + 1..ge], ",")
                             .iter()
-                            .filter_map(|v| parse_generic_param_name(v))
+                            .filter_map(|v| parse_generic_param_name(v, false))
                             .collect();
                         if ge + 1 < par - 1 {
                             java_ret_start = ge + 1;
