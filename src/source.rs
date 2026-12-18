@@ -1859,6 +1859,45 @@ fn syntax_issues(ts: &[Token]) -> Vec<String> {
         .collect()
 }
 
+fn is_type_decl_name(next: &str, kotlin: bool) -> bool {
+    (kotlin && next.len() >= 3 && next.starts_with('`') && next.ends_with('`'))
+        || (is_simple_ident(next)
+            && !matches!(
+                next,
+                "class"
+                    | "interface"
+                    | "enum"
+                    | "record"
+                    | "object"
+                    | "companion"
+                    | "where"
+                    | "extends"
+                    | "implements"
+            ))
+}
+
+fn is_header_group(ts: &[Token], start: usize, end: usize, kotlin: bool) -> bool {
+    if end >= ts.len() {
+        return false;
+    }
+    let mut brace_depth = 0usize;
+    for i in (start + 1)..end {
+        match t(ts, i) {
+            "{" => brace_depth += 1,
+            "}" => brace_depth = brace_depth.saturating_sub(1),
+            "class" | "interface" | "enum" | "record" | "object"
+                if brace_depth == 0
+                    && (i == 0 || !matches!(t(ts, i - 1), "." | "::"))
+                    && is_type_decl_name(t(ts, i + 1), kotlin) =>
+            {
+                return false;
+            }
+            _ => (),
+        }
+    }
+    true
+}
+
 pub fn broken_source_summary(path: &str, source: &str, warning: String) -> BrokenSource {
     let kotlin = path.ends_with(".kt");
     let ts = lex_with_mode(source, kotlin);
@@ -1897,8 +1936,6 @@ pub fn broken_source_summary(path: &str, source: &str, warning: String) -> Broke
     }
 
     let mut depth = 0usize;
-    let mut header_paren_depth = 0usize;
-    let mut header_bracket_depth = 0usize;
     let mut enclosing: Vec<(String, usize)> = Vec::new();
     let mut pending_type: Option<String> = None;
     let mut idx = 0;
@@ -1909,23 +1946,7 @@ pub fn broken_source_summary(path: &str, source: &str, warning: String) -> Broke
                 if idx == 0 || !matches!(t(&ts, idx - 1), "." | "::") =>
             {
                 let next = t(&ts, idx + 1);
-                let is_kotlin_backtick =
-                    kotlin && next.len() >= 3 && next.starts_with('`') && next.ends_with('`');
-                if is_kotlin_backtick
-                    || (is_simple_ident(next)
-                        && !matches!(
-                            next,
-                            "class"
-                                | "interface"
-                                | "enum"
-                                | "record"
-                                | "object"
-                                | "companion"
-                                | "where"
-                                | "extends"
-                                | "implements"
-                        ))
-                {
+                if is_type_decl_name(next, kotlin) {
                     let unescaped = next.replace('`', "");
                     simple_names.insert(next.to_string());
                     if unescaped != next {
@@ -1957,58 +1978,31 @@ pub fn broken_source_summary(path: &str, source: &str, warning: String) -> Broke
                         }
                     }
                     pending_type = Some(next.to_string());
-                    header_paren_depth = 0;
-                    header_bracket_depth = 0;
                 }
             }
-            "(" if pending_type.is_some() => header_paren_depth += 1,
-            ")" if pending_type.is_some() => {
-                header_paren_depth = header_paren_depth.saturating_sub(1);
-            }
-            "[" if pending_type.is_some() => header_bracket_depth += 1,
-            "]" if pending_type.is_some() => {
-                header_bracket_depth = header_bracket_depth.saturating_sub(1);
+            "(" | "[" if pending_type.is_some() => {
+                let end = paired(&ts, idx);
+                if is_header_group(&ts, idx, end, kotlin) {
+                    idx = end + 1;
+                    continue;
+                }
+                pending_type = None;
             }
             "{" => {
-                if pending_type.is_some() {
-                    if header_paren_depth == 0 && header_bracket_depth == 0 {
-                        depth += 1;
-                        if let Some(name) = pending_type.take() {
-                            enclosing.push((name, depth));
-                        }
-                    }
-                } else {
-                    depth += 1;
+                depth += 1;
+                if let Some(name) = pending_type.take() {
+                    enclosing.push((name, depth));
                 }
             }
             "}" => {
-                if pending_type.is_none() || (header_paren_depth == 0 && header_bracket_depth == 0)
-                {
-                    while enclosing.last().is_some_and(|(_, d)| *d >= depth) {
-                        enclosing.pop();
-                    }
-                    depth = depth.saturating_sub(1);
-                    pending_type = None;
-                    header_paren_depth = 0;
-                    header_bracket_depth = 0;
+                while enclosing.last().is_some_and(|(_, d)| *d >= depth) {
+                    enclosing.pop();
                 }
-            }
-            ";" if pending_type.is_some()
-                && header_paren_depth == 0
-                && header_bracket_depth == 0 =>
-            {
+                depth = depth.saturating_sub(1);
                 pending_type = None;
-                header_paren_depth = 0;
-                header_bracket_depth = 0;
             }
-            "fun" | "val" | "var" | "import" | "package" | "typealias"
-                if pending_type.is_some()
-                    && header_paren_depth == 0
-                    && header_bracket_depth == 0 =>
-            {
+            ";" | "fun" | "val" | "var" | "import" | "package" | "typealias" => {
                 pending_type = None;
-                header_paren_depth = 0;
-                header_bracket_depth = 0;
             }
             _ => (),
         }

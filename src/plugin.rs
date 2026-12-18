@@ -3703,4 +3703,79 @@ mod tests {
         );
         assert!(prepare_upload_confirmation(&h.invocation(), &selected).is_err());
     }
+
+    #[test]
+    fn broken_kotlin_constructor_local_class_and_unclosed_header_recovery() {
+        let h = openidea_plugin::mock::MockHost::install().with_capabilities(&[
+            "project.read",
+            "editor.read",
+            "storage",
+        ]);
+        h.add_file(
+            "src/dto/LocalInCtor.kt",
+            "package dto\nclass LocalOuter(val f: () -> Unit = { class Local {} }) {\n    class LocalNested(val x: Int\n",
+        );
+        h.add_file(
+            "src/dto/BrokenHeaderRecovery.kt",
+            "package dto\ndata class BrokenHeader(val x: Int\nclass RealOuter {\n    fun oops() { val a = 1) }\n    class RealNested(val y: Int)\n}\n",
+        );
+        h.add_file(
+            "src/web/LocalNestedController.java",
+            "package web;\nimport dto.LocalOuter.LocalNested;\n@RestController\npublic class LocalNestedController {\n    @GetMapping(\"/ln\") public LocalNested ln() { return null; }\n}\n",
+        );
+        h.add_file(
+            "src/web/RealNestedController.java",
+            "package web;\nimport dto.RealOuter.RealNested;\n@RestController\npublic class RealNestedController {\n    @GetMapping(\"/rn\") public RealNested rn() { return null; }\n}\n",
+        );
+        host::storage::set(
+            "config:/project",
+            &serde_json::to_string(&Config {
+                project_id: "123".into(),
+                ..Default::default()
+            })
+            .unwrap(),
+        )
+        .unwrap();
+
+        let export = scan(&h.invocation(), "project").unwrap();
+        let id_for = |file: &str| {
+            export
+                .endpoints
+                .iter()
+                .find(|ep| ep.file == file)
+                .unwrap()
+                .operation["operationId"]
+                .as_str()
+                .unwrap()
+                .to_owned()
+        };
+
+        for (controller, broken_file) in [
+            (
+                "src/web/LocalNestedController.java",
+                "src/dto/LocalInCtor.kt",
+            ),
+            (
+                "src/web/RealNestedController.java",
+                "src/dto/BrokenHeaderRecovery.kt",
+            ),
+        ] {
+            let filtered = filter_export(export.clone(), &[id_for(controller)]).unwrap();
+            assert!(
+                filtered.warnings.iter().any(|w| w.contains(broken_file)),
+                "{controller} filter_export should retain {broken_file}: {:?}",
+                filtered.warnings
+            );
+            assert!(prepare_upload_confirmation(&h.invocation(), &filtered).is_err());
+
+            h.select_paths(&[controller]);
+            let selected = scan(&h.invocation(), "selection").unwrap();
+            assert!(
+                selected.warnings.iter().any(|w| w.contains(broken_file)),
+                "{controller} selection scan should retain {broken_file}: {:?}",
+                selected.warnings
+            );
+            assert!(prepare_upload_confirmation(&h.invocation(), &selected).is_err());
+        }
+    }
 }
