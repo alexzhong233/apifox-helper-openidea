@@ -1896,22 +1896,16 @@ pub fn broken_source_summary(path: &str, source: &str, warning: String) -> Broke
     }
 
     let mut depth = 0usize;
-    let mut paren_depth = 0usize;
-    let mut bracket_depth = 0usize;
+    let mut header_paren_depth = 0usize;
+    let mut header_bracket_depth = 0usize;
     let mut enclosing: Vec<(String, usize)> = Vec::new();
     let mut pending_type: Option<String> = None;
     let mut idx = 0;
     while idx < ts.len() {
         let tok = t(&ts, idx);
         match tok {
-            "(" => paren_depth += 1,
-            ")" => paren_depth = paren_depth.saturating_sub(1),
-            "[" => bracket_depth += 1,
-            "]" => bracket_depth = bracket_depth.saturating_sub(1),
             "class" | "interface" | "enum" | "record" | "object"
-                if paren_depth == 0
-                    && bracket_depth == 0
-                    && (idx == 0 || t(&ts, idx - 1) != ".") =>
+                if idx == 0 || !matches!(t(&ts, idx - 1), "." | "::") =>
             {
                 let next = t(&ts, idx + 1);
                 if is_simple_ident(next)
@@ -1929,45 +1923,70 @@ pub fn broken_source_summary(path: &str, source: &str, warning: String) -> Broke
                     )
                 {
                     simple_names.insert(next.to_string());
-                    let mut nested = enclosing
-                        .iter()
-                        .map(|(n, _)| n.as_str())
-                        .collect::<Vec<_>>();
-                    nested.push(next);
-                    let nested = nested.join(".");
-                    if nested != next {
-                        simple_names.insert(nested.clone());
-                    }
-                    if package.is_empty() {
-                        qualified_names.insert(nested);
-                        qualified_names.insert(next.to_string());
-                    } else {
-                        qualified_names.insert(format!("{package}.{nested}"));
-                        qualified_names.insert(format!("{package}.{next}"));
+                    for start in 0..=enclosing.len() {
+                        let mut parts: Vec<&str> =
+                            enclosing[start..].iter().map(|(n, _)| n.as_str()).collect();
+                        parts.push(next);
+                        let nested = parts.join(".");
+                        if nested != next {
+                            simple_names.insert(nested.clone());
+                        }
+                        if package.is_empty() {
+                            qualified_names.insert(nested);
+                        } else {
+                            qualified_names.insert(format!("{package}.{nested}"));
+                        }
                     }
                     pending_type = Some(next.to_string());
+                    header_paren_depth = 0;
+                    header_bracket_depth = 0;
                 }
             }
-            "{" if paren_depth == 0 && bracket_depth == 0 => {
-                depth += 1;
-                if let Some(name) = pending_type.take() {
-                    enclosing.push((name, depth));
+            "(" if pending_type.is_some() => header_paren_depth += 1,
+            ")" if pending_type.is_some() => {
+                header_paren_depth = header_paren_depth.saturating_sub(1);
+            }
+            "[" if pending_type.is_some() => header_bracket_depth += 1,
+            "]" if pending_type.is_some() => {
+                header_bracket_depth = header_bracket_depth.saturating_sub(1);
+            }
+            "{" => {
+                if pending_type.is_some() {
+                    if header_paren_depth == 0 && header_bracket_depth == 0 {
+                        depth += 1;
+                        if let Some(name) = pending_type.take() {
+                            enclosing.push((name, depth));
+                        }
+                    }
+                } else {
+                    depth += 1;
                 }
             }
-            "}" if paren_depth == 0 && bracket_depth == 0 => {
-                while enclosing.last().is_some_and(|(_, d)| *d >= depth) {
-                    enclosing.pop();
+            "}" => {
+                if pending_type.is_none() || (header_paren_depth == 0 && header_bracket_depth == 0)
+                {
+                    while enclosing.last().is_some_and(|(_, d)| *d >= depth) {
+                        enclosing.pop();
+                    }
+                    depth = depth.saturating_sub(1);
+                    pending_type = None;
+                    header_paren_depth = 0;
+                    header_bracket_depth = 0;
                 }
-                depth = depth.saturating_sub(1);
-                pending_type = None;
             }
             ";" => {
                 pending_type = None;
+                header_paren_depth = 0;
+                header_bracket_depth = 0;
             }
             "fun" | "val" | "var" | "import" | "package" | "typealias"
-                if paren_depth == 0 && bracket_depth == 0 =>
+                if pending_type.is_some()
+                    && header_paren_depth == 0
+                    && header_bracket_depth == 0 =>
             {
                 pending_type = None;
+                header_paren_depth = 0;
+                header_bracket_depth = 0;
             }
             _ => (),
         }

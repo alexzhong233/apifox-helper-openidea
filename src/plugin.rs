@@ -3311,4 +3311,224 @@ mod tests {
             assert!(prepare_upload_confirmation(&h.invocation(), &selected).is_err());
         }
     }
+
+    #[test]
+    fn broken_ancestor_generic_argument_propagates_warning_and_blocks_wrong_package_binding() {
+        let h = openidea_plugin::mock::MockHost::install().with_capabilities(&[
+            "project.read",
+            "editor.read",
+            "storage",
+        ]);
+        h.add_file(
+            "src/common/BaseController.java",
+            "package common;\npublic class BaseController<T> {\n    @GetMapping(\"/item\") public T item() { return null; }\n}\n",
+        );
+        h.add_file(
+            "src/common/UserDto.java",
+            "package common;\npublic class UserDto { public String wrongCommonField; }\n",
+        );
+        h.add_file(
+            "src/api/UserDto.java",
+            "package api;\npublic class UserDto { public Long id;",
+        );
+        h.add_file(
+            "src/api/UserController.java",
+            "package api;\nimport common.BaseController;\n@RestController\npublic class UserController extends BaseController<UserDto> {}\n",
+        );
+        h.add_file(
+            "src/common/BaseDto.java",
+            "package common;\npublic class BaseDto<T> { public T data; }\n",
+        );
+        h.add_file(
+            "src/common/ItemDto.java",
+            "package common;\npublic class ItemDto { public String wrongCommonItem; }\n",
+        );
+        h.add_file(
+            "src/api/ItemDto.java",
+            "package api;\npublic class ItemDto { public String ok;",
+        );
+        h.add_file(
+            "src/api/WrapDto.java",
+            "package api;\nimport common.BaseDto;\npublic class WrapDto extends BaseDto<ItemDto> {}\n",
+        );
+        h.add_file(
+            "src/api/WrapController.java",
+            "package api;\n@RestController\npublic class WrapController {\n    @GetMapping(\"/wrap\") public WrapDto wrap() { return null; }\n}\n",
+        );
+        h.add_file(
+            "src/common/CleanController.java",
+            "package common;\n@RestController\npublic class CleanController {\n    @GetMapping(\"/clean\") public UserDto clean() { return null; }\n}\n",
+        );
+        host::storage::set(
+            "config:/project",
+            &serde_json::to_string(&Config {
+                project_id: "123".into(),
+                ..Default::default()
+            })
+            .unwrap(),
+        )
+        .unwrap();
+
+        let export = scan(&h.invocation(), "project").unwrap();
+        let id_for = |file: &str| {
+            export
+                .endpoints
+                .iter()
+                .find(|ep| ep.file == file)
+                .unwrap()
+                .operation["operationId"]
+                .as_str()
+                .unwrap()
+                .to_owned()
+        };
+
+        let user_id = id_for("src/api/UserController.java");
+        let user_filtered = filter_export(export.clone(), &[user_id]).unwrap();
+        assert!(
+            user_filtered
+                .warnings
+                .iter()
+                .any(|w| w.contains("src/api/UserDto.java")),
+            "broken generic arg on BaseController<UserDto> should propagate warning: {:?}",
+            user_filtered.warnings
+        );
+        assert!(
+            user_filtered.document["components"]["schemas"]
+                .get("UserDto")
+                .is_none(),
+            "should not bind api.UserDto to common.UserDto: {:?}",
+            user_filtered.document["components"]["schemas"]
+        );
+        assert!(prepare_upload_confirmation(&h.invocation(), &user_filtered).is_err());
+
+        let wrap_id = id_for("src/api/WrapController.java");
+        let wrap_filtered = filter_export(export.clone(), &[wrap_id]).unwrap();
+        assert!(
+            wrap_filtered
+                .warnings
+                .iter()
+                .any(|w| w.contains("src/api/ItemDto.java")),
+            "broken generic arg on BaseDto<ItemDto> should propagate warning: {:?}",
+            wrap_filtered.warnings
+        );
+        assert!(
+            wrap_filtered.document["components"]["schemas"]
+                .get("ItemDto")
+                .is_none(),
+            "should not bind api.ItemDto to common.ItemDto: {:?}",
+            wrap_filtered.document["components"]["schemas"]
+        );
+        assert!(prepare_upload_confirmation(&h.invocation(), &wrap_filtered).is_err());
+
+        let clean_id = id_for("src/common/CleanController.java");
+        let clean_filtered = filter_export(export, &[clean_id]).unwrap();
+        assert!(
+            clean_filtered.warnings.is_empty(),
+            "{:?}",
+            clean_filtered.warnings
+        );
+        prepare_upload_confirmation(&h.invocation(), &clean_filtered)
+            .expect("common.CleanController should stay clean");
+
+        h.select_paths(&["src/api/UserController.java"]);
+        let user_sel = scan(&h.invocation(), "selection").unwrap();
+        assert!(
+            user_sel
+                .warnings
+                .iter()
+                .any(|w| w.contains("src/api/UserDto.java")),
+            "{:?}",
+            user_sel.warnings
+        );
+        assert!(prepare_upload_confirmation(&h.invocation(), &user_sel).is_err());
+
+        h.select_paths(&["src/api/WrapController.java"]);
+        let wrap_sel = scan(&h.invocation(), "selection").unwrap();
+        assert!(
+            wrap_sel
+                .warnings
+                .iter()
+                .any(|w| w.contains("src/api/ItemDto.java")),
+            "{:?}",
+            wrap_sel.warnings
+        );
+        assert!(prepare_upload_confirmation(&h.invocation(), &wrap_sel).is_err());
+    }
+
+    #[test]
+    fn broken_kotlin_recovers_types_after_unmatched_parens_and_unclosed_outer_class() {
+        let h = openidea_plugin::mock::MockHost::install().with_capabilities(&[
+            "project.read",
+            "editor.read",
+            "storage",
+        ]);
+        h.add_file(
+            "src/dto/Models.kt",
+            "package dto\nfun helper(x: Int\ndata class UserDto(val id: Long)\nclass Outer(val f: () -> Unit = {}) {\n    class Nested(val x: Int)\n}\n",
+        );
+        h.add_file(
+            "src/dto/UnclosedFirst.kt",
+            "package dto\nclass First {\n    fun broken() {\n        val a = 1\n}\nclass Second {\n    class Inner(val y: Int)\n}\n",
+        );
+        h.add_file(
+            "src/web/UserDtoController.java",
+            "package web;\nimport dto.UserDto;\n@RestController\npublic class UserDtoController {\n    @GetMapping(\"/u\") public UserDto u() { return null; }\n}\n",
+        );
+        h.add_file(
+            "src/web/OuterNestedController.java",
+            "package web;\nimport dto.Outer.Nested;\n@RestController\npublic class OuterNestedController {\n    @GetMapping(\"/n\") public Nested n() { return null; }\n}\n",
+        );
+        h.add_file(
+            "src/web/SecondInnerController.java",
+            "package web;\nimport dto.Second.Inner;\n@RestController\npublic class SecondInnerController {\n    @GetMapping(\"/i\") public Inner i() { return null; }\n}\n",
+        );
+        host::storage::set(
+            "config:/project",
+            &serde_json::to_string(&Config {
+                project_id: "123".into(),
+                ..Default::default()
+            })
+            .unwrap(),
+        )
+        .unwrap();
+
+        let export = scan(&h.invocation(), "project").unwrap();
+        let id_for = |file: &str| {
+            export
+                .endpoints
+                .iter()
+                .find(|ep| ep.file == file)
+                .unwrap()
+                .operation["operationId"]
+                .as_str()
+                .unwrap()
+                .to_owned()
+        };
+
+        for (controller, broken_file) in [
+            ("src/web/UserDtoController.java", "src/dto/Models.kt"),
+            ("src/web/OuterNestedController.java", "src/dto/Models.kt"),
+            (
+                "src/web/SecondInnerController.java",
+                "src/dto/UnclosedFirst.kt",
+            ),
+        ] {
+            let filtered = filter_export(export.clone(), &[id_for(controller)]).unwrap();
+            assert!(
+                filtered.warnings.iter().any(|w| w.contains(broken_file)),
+                "{controller} filter_export should keep {broken_file}: {:?}",
+                filtered.warnings
+            );
+            assert!(prepare_upload_confirmation(&h.invocation(), &filtered).is_err());
+
+            h.select_paths(&[controller]);
+            let selected = scan(&h.invocation(), "selection").unwrap();
+            assert!(
+                selected.warnings.iter().any(|w| w.contains(broken_file)),
+                "{controller} selection scan should keep {broken_file}: {:?}",
+                selected.warnings
+            );
+            assert!(prepare_upload_confirmation(&h.invocation(), &selected).is_err());
+        }
+    }
 }

@@ -1010,18 +1010,39 @@ fn bound_type(
     index: &ClassIndex,
     bindings: &BTreeMap<String, Type>,
 ) -> Type {
+    let mut ignored = BTreeSet::new();
+    bound_type_with_broken(ty, ctx, index, bindings, &mut ignored)
+}
+
+fn bound_type_with_broken(
+    ty: &Type,
+    ctx: &Class,
+    index: &ClassIndex,
+    bindings: &BTreeMap<String, Type>,
+    broken_warnings: &mut BTreeSet<String>,
+) -> Type {
     if bindings.contains_key(&ty.name) {
         return ty.substitute(bindings);
     }
+    let name = match index.resolve(&ty.name, ctx, false) {
+        ResolveOutcome::Found(c) => c.qualified(),
+        ResolveOutcome::Broken {
+            warnings,
+            qualified,
+        } => {
+            broken_warnings.extend(warnings);
+            qualified.unwrap_or_else(|| Schemas::external_name(&ty.name, ctx))
+        }
+        ResolveOutcome::Ambiguous(_) | ResolveOutcome::Missing => {
+            Schemas::external_name(&ty.name, ctx)
+        }
+    };
     Type {
-        name: index
-            .resolve_quiet(&ty.name, ctx)
-            .map(|c| c.qualified())
-            .unwrap_or_else(|| Schemas::external_name(&ty.name, ctx)),
+        name,
         args: ty
             .args
             .iter()
-            .map(|arg| bound_type(arg, ctx, index, bindings))
+            .map(|arg| bound_type_with_broken(arg, ctx, index, bindings, broken_warnings))
             .collect(),
         ..ty.clone()
     }
@@ -1060,22 +1081,26 @@ fn collect_ancestors_with_broken<'a>(
             match index.resolve(&raw_ty.name, curr, false) {
                 ResolveOutcome::Found(parent) => {
                     if seen.insert(parent.qualified()) {
-                        let next_bindings: BTreeMap<String, Type> = parent
-                            .generics
+                        let bound_args: Vec<Type> = raw_ty
+                            .args
                             .iter()
-                            .cloned()
-                            .zip(
-                                raw_ty
-                                    .args
-                                    .iter()
-                                    .map(|arg| bound_type(arg, curr, index, &bindings)),
-                            )
+                            .map(|arg| {
+                                bound_type_with_broken(
+                                    arg,
+                                    curr,
+                                    index,
+                                    &bindings,
+                                    &mut broken_warnings,
+                                )
+                            })
                             .collect();
+                        let next_bindings: BTreeMap<String, Type> =
+                            parent.generics.iter().cloned().zip(bound_args).collect();
                         ancestors.push((parent, next_bindings.clone()));
                         queue.push_back((parent, next_bindings));
                     }
                 }
-                ResolveOutcome::Broken(warnings) => {
+                ResolveOutcome::Broken { warnings, .. } => {
                     broken_warnings.extend(warnings);
                 }
                 ResolveOutcome::Ambiguous(_) | ResolveOutcome::Missing => {}

@@ -148,7 +148,10 @@ impl Type {
 pub(crate) enum ResolveOutcome<'a> {
     Found(&'a Class),
     Ambiguous(BTreeSet<String>),
-    Broken(Vec<String>),
+    Broken {
+        warnings: Vec<String>,
+        qualified: Option<String>,
+    },
     Missing,
 }
 
@@ -210,9 +213,13 @@ impl<'a> ClassIndex<'a> {
 
     fn resolve_found_or_broken(&self, c: &'a Class) -> ResolveOutcome<'a> {
         if c.is_external {
-            let warnings = self.broken_for_qualified(&c.qualified());
+            let qualified = c.qualified();
+            let warnings = self.broken_for_qualified(&qualified);
             if !warnings.is_empty() {
-                return ResolveOutcome::Broken(warnings);
+                return ResolveOutcome::Broken {
+                    warnings,
+                    qualified: Some(qualified),
+                };
             }
         }
         ResolveOutcome::Found(c)
@@ -230,7 +237,10 @@ impl<'a> ClassIndex<'a> {
             }
             let broken = self.broken_for_qualified(name);
             if !broken.is_empty() {
-                return ResolveOutcome::Broken(broken);
+                return ResolveOutcome::Broken {
+                    warnings: broken,
+                    qualified: Some(name.to_string()),
+                };
             }
             if let Some((head, tail)) = name.split_once('.') {
                 match self.resolve(head, ctx, false) {
@@ -241,10 +251,21 @@ impl<'a> ClassIndex<'a> {
                         }
                         let broken = self.broken_for_qualified(&candidate);
                         if !broken.is_empty() {
-                            return ResolveOutcome::Broken(broken);
+                            return ResolveOutcome::Broken {
+                                warnings: broken,
+                                qualified: Some(candidate),
+                            };
                         }
                     }
-                    ResolveOutcome::Broken(warnings) => return ResolveOutcome::Broken(warnings),
+                    ResolveOutcome::Broken {
+                        warnings,
+                        qualified,
+                    } => {
+                        return ResolveOutcome::Broken {
+                            warnings,
+                            qualified: qualified.map(|q| format!("{q}.{tail}")),
+                        };
+                    }
                     ResolveOutcome::Ambiguous(_) | ResolveOutcome::Missing => {}
                 }
                 for imp in ctx
@@ -268,7 +289,10 @@ impl<'a> ClassIndex<'a> {
                         .into_iter()
                         .collect();
                     if !broken.is_empty() {
-                        return ResolveOutcome::Broken(broken);
+                        return ResolveOutcome::Broken {
+                            warnings: broken,
+                            qualified: Some(candidate),
+                        };
                     }
                 }
             }
@@ -289,7 +313,10 @@ impl<'a> ClassIndex<'a> {
             }
             let broken = self.broken_for_qualified(&buf);
             if !broken.is_empty() {
-                return ResolveOutcome::Broken(broken);
+                return ResolveOutcome::Broken {
+                    warnings: broken,
+                    qualified: Some(buf),
+                };
             }
             match enclosing.rsplit_once('.') {
                 Some((parent, _)) => enclosing = parent,
@@ -312,7 +339,10 @@ impl<'a> ClassIndex<'a> {
                 } else {
                     let broken = self.broken_for_qualified(w);
                     if !broken.is_empty() {
-                        ResolveOutcome::Broken(broken)
+                        ResolveOutcome::Broken {
+                            warnings: broken,
+                            qualified: Some((*w).to_string()),
+                        }
                     } else {
                         ResolveOutcome::Missing
                     }
@@ -344,7 +374,10 @@ impl<'a> ClassIndex<'a> {
             .into_iter()
             .collect();
         if !broken_same_pkg.is_empty() {
-            return ResolveOutcome::Broken(broken_same_pkg);
+            return ResolveOutcome::Broken {
+                warnings: broken_same_pkg,
+                qualified: Some(buf),
+            };
         }
         let external = if respect_external {
             Schemas::external_name(name, ctx)
@@ -353,6 +386,7 @@ impl<'a> ClassIndex<'a> {
         };
         let mut wildcard = BTreeSet::new();
         let mut broken_wildcard = BTreeSet::new();
+        let mut broken_wildcard_qualified = None;
         for p in ctx.imports.iter().filter_map(|i| i.strip_suffix(".*")) {
             buf.clear();
             buf.push_str(p);
@@ -368,11 +402,17 @@ impl<'a> ClassIndex<'a> {
                     || (b.package == p && b.simple_names.contains(name))
                 {
                     broken_wildcard.insert(b.warning.clone());
+                    if broken_wildcard_qualified.is_none() {
+                        broken_wildcard_qualified = Some(buf.clone());
+                    }
                 }
             }
         }
         if !broken_wildcard.is_empty() {
-            return ResolveOutcome::Broken(broken_wildcard.into_iter().collect());
+            return ResolveOutcome::Broken {
+                warnings: broken_wildcard.into_iter().collect(),
+                qualified: broken_wildcard_qualified,
+            };
         }
         if !wildcard.is_empty() {
             return if wildcard.len() > 1 {
@@ -387,16 +427,25 @@ impl<'a> ClassIndex<'a> {
         if respect_external && external != name {
             return ResolveOutcome::Missing;
         }
-        let broken_simple: Vec<String> = self
-            .broken_sources
-            .iter()
-            .filter(|b| b.simple_names.contains(name))
-            .map(|b| b.warning.clone())
-            .collect::<BTreeSet<_>>()
-            .into_iter()
-            .collect();
+        let mut broken_simple = BTreeSet::new();
+        let mut broken_simple_qualified = None;
+        for b in self.broken_sources {
+            if b.simple_names.contains(name) {
+                broken_simple.insert(b.warning.clone());
+                if broken_simple_qualified.is_none() {
+                    broken_simple_qualified = Some(if b.package.is_empty() {
+                        name.to_string()
+                    } else {
+                        format!("{}.{name}", b.package)
+                    });
+                }
+            }
+        }
         if !broken_simple.is_empty() {
-            return ResolveOutcome::Broken(broken_simple);
+            return ResolveOutcome::Broken {
+                warnings: broken_simple.into_iter().collect(),
+                qualified: broken_simple_qualified,
+            };
         }
         let Some(indices) = self.by_simple.get(name) else {
             return ResolveOutcome::Missing;
@@ -417,9 +466,9 @@ impl<'a> ClassIndex<'a> {
     pub(crate) fn resolve_quiet(&self, name: &str, ctx: &Class) -> Option<&'a Class> {
         match self.resolve(name, ctx, false) {
             ResolveOutcome::Found(c) => Some(c),
-            ResolveOutcome::Ambiguous(_) | ResolveOutcome::Broken(_) | ResolveOutcome::Missing => {
-                None
-            }
+            ResolveOutcome::Ambiguous(_)
+            | ResolveOutcome::Broken { .. }
+            | ResolveOutcome::Missing => None,
         }
     }
 }
@@ -550,7 +599,7 @@ impl<'a> Schemas<'a> {
                 ));
                 None
             }
-            ResolveOutcome::Broken(warnings) => {
+            ResolveOutcome::Broken { warnings, .. } => {
                 for w in warnings {
                     self.warn(w);
                 }
@@ -560,11 +609,30 @@ impl<'a> Schemas<'a> {
         }
     }
     fn canonical(&mut self, ty: &Type, ctx: &Class) -> Type {
+        let name = match self.index.resolve(&ty.name, ctx, true) {
+            ResolveOutcome::Found(c) => c.qualified(),
+            ResolveOutcome::Ambiguous(candidates) => {
+                self.warn(format!(
+                    "类型 {} 存在歧义（{}）：{}，未选择任一模型",
+                    ty.name,
+                    ctx.path,
+                    candidates.into_iter().collect::<Vec<_>>().join("、")
+                ));
+                Self::external_name(&ty.name, ctx)
+            }
+            ResolveOutcome::Broken {
+                warnings,
+                qualified,
+            } => {
+                for w in warnings {
+                    self.warn(w);
+                }
+                qualified.unwrap_or_else(|| Self::external_name(&ty.name, ctx))
+            }
+            ResolveOutcome::Missing => Self::external_name(&ty.name, ctx),
+        };
         Type {
-            name: self
-                .resolve(&ty.name, ctx)
-                .map(Class::qualified)
-                .unwrap_or_else(|| Self::external_name(&ty.name, ctx)),
+            name,
             args: ty.args.iter().map(|t| self.canonical(t, ctx)).collect(),
             ..ty.clone()
         }
