@@ -132,7 +132,7 @@ impl Type {
         )
     }
     pub fn substitute(&self, bindings: &BTreeMap<String, Type>) -> Self {
-        if let Some(t) = bindings.get(&self.name) {
+        if let Some(t) = lookup_binding(bindings, &self.name) {
             let mut t = t.clone();
             t.array += self.array;
             t.nullable |= self.nullable;
@@ -143,6 +143,24 @@ impl Type {
             ..self.clone()
         }
     }
+}
+
+pub(crate) fn same_type_param(declared: &str, name: &str) -> bool {
+    declared == name || declared.trim_matches('`') == name.trim_matches('`')
+}
+
+pub(crate) fn lookup_binding<'a>(
+    bindings: &'a BTreeMap<String, Type>,
+    name: &str,
+) -> Option<&'a Type> {
+    if let Some(found) = bindings.get(name) {
+        return Some(found);
+    }
+    let unescaped = name.trim_matches('`');
+    bindings
+        .iter()
+        .find(|(k, _)| k.trim_matches('`') == unescaped)
+        .map(|(_, v)| v)
 }
 
 pub(crate) enum ResolveOutcome<'a> {
@@ -212,13 +230,53 @@ impl<'a> ClassIndex<'a> {
         self.by_qualified.contains_key(q)
     }
 
+    fn has_workspace_qualified(&self, qualified: &str) -> bool {
+        self.get_qualified(qualified)
+            .is_some_and(|c| !c.is_external)
+    }
+
+    fn broken_matches_qualified(&self, broken: &source::BrokenSource, qualified: &str) -> bool {
+        let mut candidate = qualified;
+        loop {
+            if broken.qualified_names.contains(candidate) {
+                return true;
+            }
+            if !self.has_workspace_qualified(candidate) {
+                if broken.hint_qualified_names.contains(candidate) {
+                    return true;
+                }
+                if broken.package.is_empty() {
+                    let rel = candidate.replace('.', "/");
+                    let simple = candidate.rsplit('.').next().unwrap_or(candidate);
+                    for ext in ["java", "kt"] {
+                        if ext == "kt" && is_implicit_builtin_type(simple) {
+                            continue;
+                        }
+                        let suffix = format!("/{rel}.{ext}");
+                        if broken.path == format!("{rel}.{ext}") || broken.path.ends_with(&suffix) {
+                            return true;
+                        }
+                    }
+                }
+            }
+            let Some((parent, _)) = candidate.rsplit_once('.') else {
+                break;
+            };
+            if !broken.package.is_empty() && parent.len() <= broken.package.len() {
+                break;
+            }
+            candidate = parent;
+        }
+        false
+    }
+
     fn broken_for_qualified(&self, qualified: &str) -> Vec<String> {
         if self.broken_sources.is_empty() || qualified.is_empty() {
             return Vec::new();
         }
         self.broken_sources
             .iter()
-            .filter(|b| broken_matches_qualified(b, qualified))
+            .filter(|b| self.broken_matches_qualified(b, qualified))
             .map(|b| b.warning.clone())
             .collect::<BTreeSet<_>>()
             .into_iter()
@@ -243,7 +301,7 @@ impl<'a> ClassIndex<'a> {
         if name.contains('.') {
             return false;
         }
-        if ctx.generics.iter().any(|g| g == name) {
+        if ctx.generics.iter().any(|g| same_type_param(g, name)) {
             return true;
         }
         let mut buf = String::new();
@@ -258,7 +316,7 @@ impl<'a> ClassIndex<'a> {
             if enclosing != ctx.name
                 && self
                     .get_qualified(&buf)
-                    .is_some_and(|outer| outer.generics.iter().any(|g| g == name))
+                    .is_some_and(|outer| outer.generics.iter().any(|g| same_type_param(g, name)))
             {
                 return true;
             }
@@ -281,7 +339,7 @@ impl<'a> ClassIndex<'a> {
         ctx: &Class,
         respect_external: bool,
     ) -> ResolveOutcome<'a> {
-        if !name.contains('.') && ctx.generics.iter().any(|g| g == name) {
+        if !name.contains('.') && ctx.generics.iter().any(|g| same_type_param(g, name)) {
             return ResolveOutcome::Missing;
         }
         if name.contains('.') {
@@ -334,8 +392,8 @@ impl<'a> ClassIndex<'a> {
                         .broken_sources
                         .iter()
                         .filter(|b| {
-                            broken_matches_qualified(b, &candidate)
-                                || broken_matches_qualified(b, imp)
+                            self.broken_matches_qualified(b, &candidate)
+                                || self.broken_matches_qualified(b, imp)
                         })
                         .map(|b| b.warning.clone())
                         .collect::<BTreeSet<_>>()
@@ -363,7 +421,7 @@ impl<'a> ClassIndex<'a> {
                 && enclosing != ctx.name
                 && self
                     .get_qualified(&buf)
-                    .is_some_and(|outer| outer.generics.iter().any(|g| g == name))
+                    .is_some_and(|outer| outer.generics.iter().any(|g| same_type_param(g, name)))
             {
                 return ResolveOutcome::Missing;
             }
@@ -425,7 +483,7 @@ impl<'a> ClassIndex<'a> {
             .broken_sources
             .iter()
             .filter(|b| {
-                broken_matches_qualified(b, &buf)
+                self.broken_matches_qualified(b, &buf)
                     || (!ctx.package.is_empty()
                         && b.package == ctx.package
                         && b.simple_names.contains(name))
@@ -459,8 +517,10 @@ impl<'a> ClassIndex<'a> {
                 wildcard.insert(buf.clone());
             }
             for b in self.broken_sources {
-                if broken_matches_qualified(b, &buf)
-                    || (b.package == p && b.simple_names.contains(name))
+                if self.broken_matches_qualified(b, &buf)
+                    || (!self.has_workspace_qualified(&buf)
+                        && b.package == p
+                        && b.simple_names.contains(name))
                 {
                     broken_wildcard.insert(b.warning.clone());
                     if broken_wildcard_qualified.is_none() {
@@ -610,36 +670,6 @@ pub(crate) fn is_implicit_builtin_type(name: &str) -> bool {
     ) || temporal_format(name).is_some()
 }
 
-fn broken_matches_qualified(broken: &source::BrokenSource, qualified: &str) -> bool {
-    let mut candidate = qualified;
-    loop {
-        if broken.qualified_names.contains(candidate) {
-            return true;
-        }
-        if broken.package.is_empty() {
-            let rel = candidate.replace('.', "/");
-            let simple = candidate.rsplit('.').next().unwrap_or(candidate);
-            for ext in ["java", "kt"] {
-                if ext == "kt" && is_implicit_builtin_type(simple) {
-                    continue;
-                }
-                let suffix = format!("/{rel}.{ext}");
-                if broken.path == format!("{rel}.{ext}") || broken.path.ends_with(&suffix) {
-                    return true;
-                }
-            }
-        }
-        let Some((parent, _)) = candidate.rsplit_once('.') else {
-            break;
-        };
-        if !broken.package.is_empty() && parent.len() <= broken.package.len() {
-            break;
-        }
-        candidate = parent;
-    }
-    false
-}
-
 pub struct Schemas<'a> {
     pub classes: &'a [Class],
     pub components: BTreeMap<String, Value>,
@@ -740,7 +770,9 @@ impl<'a> Schemas<'a> {
         }
     }
     pub fn resolve(&mut self, name: &str, ctx: &Class) -> Option<&'a Class> {
-        if self.active_stack.is_empty() && !name.contains('.') && self.op_type_params.contains(name)
+        if self.active_stack.is_empty()
+            && !name.contains('.')
+            && self.op_type_params.iter().any(|g| same_type_param(g, name))
         {
             return None;
         }
@@ -766,7 +798,10 @@ impl<'a> Schemas<'a> {
     fn canonical(&mut self, ty: &Type, ctx: &Class) -> Type {
         let name = if (self.active_stack.is_empty()
             && !ty.name.contains('.')
-            && self.op_type_params.contains(&ty.name))
+            && self
+                .op_type_params
+                .iter()
+                .any(|g| same_type_param(g, &ty.name)))
             || self.index.is_type_param(&ty.name, ctx)
         {
             ty.name.clone()

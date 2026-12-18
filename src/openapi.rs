@@ -1080,7 +1080,7 @@ fn collect_substituted_type_params(
     index: &ClassIndex,
     out: &mut BTreeSet<String>,
 ) {
-    if let Some(subst) = bindings.get(&ty.name) {
+    if let Some(subst) = crate::schema::lookup_binding(bindings, &ty.name) {
         if index.is_type_param(&subst.name, c) {
             out.insert(subst.name.clone());
         }
@@ -1112,7 +1112,7 @@ fn bound_type_with_broken(
     bindings: &BTreeMap<String, Type>,
     broken_warnings: &mut BTreeSet<String>,
 ) -> Type {
-    if bindings.contains_key(&ty.name) {
+    if crate::schema::lookup_binding(bindings, &ty.name).is_some() {
         return ty.substitute(bindings);
     }
     if index.is_type_param(&ty.name, ctx) {
@@ -1181,11 +1181,12 @@ fn collect_ancestors_with_broken<'a>(
     while let Some((curr, bindings)) = queue.pop_front() {
         for base in curr.bases.iter().chain(curr.interfaces.iter()) {
             let parsed = Type::parse(base);
-            let (parent_name, prebound_args) = if let Some(subst) = bindings.get(&parsed.name) {
-                (subst.name.as_str(), Some(&subst.args))
-            } else {
-                (parsed.name.as_str(), None)
-            };
+            let (parent_name, prebound_args) =
+                if let Some(subst) = crate::schema::lookup_binding(&bindings, &parsed.name) {
+                    (subst.name.as_str(), Some(&subst.args))
+                } else {
+                    (parsed.name.as_str(), None)
+                };
             match index.resolve(parent_name, curr, false) {
                 ResolveOutcome::Found(parent) => {
                     if seen.insert(parent.qualified()) {

@@ -128,6 +128,7 @@ pub struct BrokenSource {
     pub package: String,
     pub simple_names: BTreeSet<String>,
     pub qualified_names: BTreeSet<String>,
+    pub hint_qualified_names: BTreeSet<String>,
 }
 impl Class {
     pub fn qualified(&self) -> String {
@@ -601,7 +602,7 @@ fn parse_generic_param_name(tokens: &[Token]) -> Option<String> {
     while matches!(t(tokens, i), "in" | "out" | "reified") {
         i += 1;
     }
-    let name = t(tokens, i).trim_matches('`');
+    let name = t(tokens, i);
     (!name.is_empty()).then(|| name.to_string())
 }
 
@@ -1951,6 +1952,7 @@ pub fn broken_source_summary(path: &str, source: &str, warning: String) -> Broke
 
     let mut simple_names = BTreeSet::new();
     let mut qualified_names = BTreeSet::new();
+    let mut hint_qualified_names = BTreeSet::new();
     let mut depth = 0usize;
     let mut enclosing: Vec<(String, usize)> = Vec::new();
     let mut pending_type: Option<String> = None;
@@ -2045,15 +2047,15 @@ pub fn broken_source_summary(path: &str, source: &str, warning: String) -> Broke
         if !kotlin {
             simple_names.insert(stem.to_string());
             if package.is_empty() {
-                qualified_names.insert(stem.to_string());
+                hint_qualified_names.insert(stem.to_string());
             } else {
-                qualified_names.insert(format!("{package}.{stem}"));
+                hint_qualified_names.insert(format!("{package}.{stem}"));
             }
         } else if !crate::schema::is_implicit_builtin_type(stem) {
             if package.is_empty() {
-                qualified_names.insert(stem.to_string());
+                hint_qualified_names.insert(stem.to_string());
             } else {
-                qualified_names.insert(format!("{package}.{stem}"));
+                hint_qualified_names.insert(format!("{package}.{stem}"));
             }
             if simple_names.is_empty() && !saw_kotlin_top_level_non_type {
                 simple_names.insert(stem.to_string());
@@ -2067,5 +2069,6 @@ pub fn broken_source_summary(path: &str, source: &str, warning: String) -> Broke
         package,
         simple_names,
         qualified_names,
+        hint_qualified_names,
     }
 }

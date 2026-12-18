@@ -4079,4 +4079,108 @@ mod tests {
         prepare_upload_confirmation(&h.invocation(), &selected)
             .expect("selection scan on generic controller should not fail syntax gate");
     }
+
+    #[test]
+    fn escaped_kotlin_generic_parameter_names_substitute_consistently() {
+        let h = openidea_plugin::mock::MockHost::install().with_capabilities(&[
+            "project.read",
+            "editor.read",
+            "storage",
+        ]);
+        h.add_file(
+            "src/dto/Box.kt",
+            "package dto\ndata class Box<`T`>(val value: `T`)\ndata class MixedBox<`T`>(val value: T)\n",
+        );
+        h.add_file(
+            "src/api/BoxController.kt",
+            "package api\nimport dto.Box\nimport dto.MixedBox\n@RestController\n@RequestMapping(\"/api\")\nclass BoxController {\n    @GetMapping(\"/box\")\n    fun getBox(): Box<String> = throw RuntimeException()\n    @GetMapping(\"/mixed\")\n    fun getMixed(): MixedBox<String> = throw RuntimeException()\n}\n",
+        );
+        host::storage::set(
+            "config:/project",
+            &serde_json::to_string(&Config {
+                project_id: "123".into(),
+                ..Default::default()
+            })
+            .unwrap(),
+        )
+        .unwrap();
+
+        let export = scan(&h.invocation(), "project").unwrap();
+        assert_eq!(export.endpoints.len(), 2);
+        assert!(export.warnings.is_empty(), "{:?}", export.warnings);
+        let schemas = export.document["components"]["schemas"]
+            .as_object()
+            .expect("components.schemas should be an object");
+        for model in ["BoxString", "MixedBoxString"] {
+            let schema = schemas
+                .get(model)
+                .unwrap_or_else(|| panic!("missing schema for {model}: {schemas:?}"));
+            assert_eq!(
+                schema["properties"]["value"]["type"], "string",
+                "escaped generic parameter in {model} should substitute to string: {schema:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn filename_hint_in_broken_utility_file_does_not_shadow_parsed_enclosing_class() {
+        for broken_util in [
+            "package api\nfun ApiController.ext(x: Int",
+            "/* unterminated\npackage api\nfun ApiController.ext()",
+        ] {
+            let h = openidea_plugin::mock::MockHost::install().with_capabilities(&[
+                "project.read",
+                "editor.read",
+                "storage",
+            ]);
+            h.add_file(
+                "src/api/Base.kt",
+                "package api\nopen class Base<T> {\n    @GetMapping(\"/base\")\n    fun base(): T = throw RuntimeException()\n}\n",
+            );
+            h.add_file(
+                "src/api/Controllers.kt",
+                "package api\n@RestController\n@RequestMapping(\"/api\")\nclass ApiController : Base<String>() {\n    @GetMapping(\"/ping\")\n    fun ping(): String = \"ok\"\n}\n",
+            );
+            h.add_file("src/api/ApiController.kt", broken_util);
+            host::storage::set(
+                "config:/project",
+                &serde_json::to_string(&Config {
+                    project_id: "123".into(),
+                    ..Default::default()
+                })
+                .unwrap(),
+            )
+            .unwrap();
+
+            let export = scan(&h.invocation(), "project").unwrap();
+            let ids: Vec<String> = export
+                .endpoints
+                .iter()
+                .filter(|ep| ep.file == "src/api/Controllers.kt")
+                .map(|ep| ep.operation["operationId"].as_str().unwrap().to_owned())
+                .collect();
+            assert_eq!(
+                ids.len(),
+                2,
+                "Controllers.kt should keep both /api/ping and inherited /api/base: {:?}",
+                export
+                    .endpoints
+                    .iter()
+                    .map(|ep| (&ep.file, &ep.path))
+                    .collect::<Vec<_>>()
+            );
+
+            let filtered = filter_export(export, &ids).unwrap();
+            assert!(filtered.warnings.is_empty(), "{:?}", filtered.warnings);
+            prepare_upload_confirmation(&h.invocation(), &filtered)
+                .expect("filter_export for Controllers.kt should not be blocked by utility ApiController.kt");
+
+            h.select_paths(&["src/api/Controllers.kt"]);
+            let selected = scan(&h.invocation(), "selection").unwrap();
+            assert_eq!(selected.endpoints.len(), 2);
+            assert!(selected.warnings.is_empty(), "{:?}", selected.warnings);
+            prepare_upload_confirmation(&h.invocation(), &selected)
+                .expect("selection scan for Controllers.kt should not be blocked by utility ApiController.kt");
+        }
+    }
 }
