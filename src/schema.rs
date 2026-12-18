@@ -485,17 +485,27 @@ pub(crate) fn path_in_dir(path: &str, dir: &str) -> bool {
 }
 
 fn broken_matches_qualified(broken: &source::BrokenSource, qualified: &str) -> bool {
-    if broken.qualified_names.contains(qualified) {
-        return true;
-    }
-    if broken.package.is_empty() {
-        let rel = qualified.replace('.', "/");
-        for ext in ["java", "kt"] {
-            let suffix = format!("/{rel}.{ext}");
-            if broken.path == format!("{rel}.{ext}") || broken.path.ends_with(&suffix) {
-                return true;
+    let mut candidate = qualified;
+    loop {
+        if broken.qualified_names.contains(candidate) {
+            return true;
+        }
+        if broken.package.is_empty() {
+            let rel = candidate.replace('.', "/");
+            for ext in ["java", "kt"] {
+                let suffix = format!("/{rel}.{ext}");
+                if broken.path == format!("{rel}.{ext}") || broken.path.ends_with(&suffix) {
+                    return true;
+                }
             }
         }
+        let Some((parent, _)) = candidate.rsplit_once('.') else {
+            break;
+        };
+        if !broken.package.is_empty() && parent.len() <= broken.package.len() {
+            break;
+        }
+        candidate = parent;
     }
     false
 }

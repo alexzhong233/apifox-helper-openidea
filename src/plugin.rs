@@ -3778,4 +3778,98 @@ mod tests {
             assert!(prepare_upload_confirmation(&h.invocation(), &selected).is_err());
         }
     }
+
+    #[test]
+    fn broken_enclosing_type_with_unterminated_string_blocks_nested_import() {
+        let h = openidea_plugin::mock::MockHost::install().with_capabilities(&[
+            "project.read",
+            "editor.read",
+            "storage",
+        ]);
+        h.add_file(
+            "src/dto/Outer.java",
+            "package dto;\npublic class Outer {\n    String broken = \"unterminated\n    public static class Nested { public int id; }\n}\n",
+        );
+        h.add_file(
+            "src/dto/KtOuter.kt",
+            "package dto\nclass KtOuter {\n    val broken = \"unterminated\n    class Nested(val id: Int)\n}\n",
+        );
+        h.add_file(
+            "src/web/ExplicitNestedController.java",
+            "package web;\nimport dto.Outer.Nested;\n@RestController\npublic class ExplicitNestedController {\n    @GetMapping(\"/en\") public Nested get() { return null; }\n}\n",
+        );
+        h.add_file(
+            "src/web/WildcardNestedController.java",
+            "package web;\nimport dto.Outer.*;\n@RestController\npublic class WildcardNestedController {\n    @GetMapping(\"/wn\") public Nested get() { return null; }\n}\n",
+        );
+        h.add_file(
+            "src/web/KtNestedController.java",
+            "package web;\nimport dto.KtOuter.Nested;\n@RestController\npublic class KtNestedController {\n    @GetMapping(\"/kn\") public Nested get() { return null; }\n}\n",
+        );
+        h.add_file(
+            "src/web/CleanController.java",
+            "package web;\n@RestController\npublic class CleanController {\n    @GetMapping(\"/clean\") public String clean() { return \"ok\"; }\n}\n",
+        );
+        host::storage::set(
+            "config:/project",
+            &serde_json::to_string(&Config {
+                project_id: "123".into(),
+                ..Default::default()
+            })
+            .unwrap(),
+        )
+        .unwrap();
+
+        let export = scan(&h.invocation(), "project").unwrap();
+        let id_for = |file: &str| {
+            export
+                .endpoints
+                .iter()
+                .find(|ep| ep.file == file)
+                .unwrap()
+                .operation["operationId"]
+                .as_str()
+                .unwrap()
+                .to_owned()
+        };
+
+        for (controller, broken_file) in [
+            (
+                "src/web/ExplicitNestedController.java",
+                "src/dto/Outer.java",
+            ),
+            (
+                "src/web/WildcardNestedController.java",
+                "src/dto/Outer.java",
+            ),
+            ("src/web/KtNestedController.java", "src/dto/KtOuter.kt"),
+        ] {
+            let filtered = filter_export(export.clone(), &[id_for(controller)]).unwrap();
+            assert!(
+                filtered.warnings.iter().any(|w| w.contains(broken_file)),
+                "{controller} filter_export should retain {broken_file}: {:?}",
+                filtered.warnings
+            );
+            assert!(prepare_upload_confirmation(&h.invocation(), &filtered).is_err());
+
+            h.select_paths(&[controller]);
+            let selected = scan(&h.invocation(), "selection").unwrap();
+            assert!(
+                selected.warnings.iter().any(|w| w.contains(broken_file)),
+                "{controller} selection scan should retain {broken_file}: {:?}",
+                selected.warnings
+            );
+            assert!(prepare_upload_confirmation(&h.invocation(), &selected).is_err());
+        }
+
+        let clean_id = id_for("src/web/CleanController.java");
+        let clean_filtered = filter_export(export, &[clean_id]).unwrap();
+        assert!(
+            clean_filtered.warnings.is_empty(),
+            "{:?}",
+            clean_filtered.warnings
+        );
+        prepare_upload_confirmation(&h.invocation(), &clean_filtered)
+            .expect("clean controller should not be blocked by Outer/KtOuter");
+    }
 }
