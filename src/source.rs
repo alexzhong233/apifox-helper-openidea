@@ -77,6 +77,7 @@ pub struct Method {
     pub name: String,
     pub ty: String,
     pub annotations: Vec<Annotation>,
+    pub generics: Vec<String>,
     pub params: Vec<Field>,
     pub doc: String,
     pub start_line: u32,
@@ -595,6 +596,15 @@ fn doc(s: &str) -> String {
         .trim()
         .to_string()
 }
+fn parse_generic_param_name(tokens: &[Token]) -> Option<String> {
+    let (_, _, mut i) = prefix(tokens, 0);
+    while matches!(t(tokens, i), "in" | "out" | "reified") {
+        i += 1;
+    }
+    let name = t(tokens, i).trim_matches('`');
+    (!name.is_empty()).then(|| name.to_string())
+}
+
 fn prefix(ts: &[Token], mut i: usize) -> (Vec<Annotation>, String, usize) {
     let mut anns = Vec::new();
     let mut docs = Vec::new();
@@ -1387,7 +1397,7 @@ fn parse_tokens(
             }
             c.generics = split(&ts[p + 1..e], ",")
                 .iter()
-                .map(|v| t(v, 0).to_string())
+                .filter_map(|v| parse_generic_param_name(v))
                 .collect();
             p = e + 1;
         }
@@ -1635,6 +1645,28 @@ fn parse_tokens(
             if t(ts, par) == "(" {
                 let end = paired(ts, par);
                 let name = t(ts, par - 1).to_string();
+                let mut method_generics = Vec::new();
+                let mut java_ret_start = n;
+                if kotlin && t(ts, n) == "fun" && t(ts, n + 1) == "<" {
+                    let ge = paired(ts, n + 1);
+                    if ge < par {
+                        method_generics = split(&ts[n + 2..ge], ",")
+                            .iter()
+                            .filter_map(|v| parse_generic_param_name(v))
+                            .collect();
+                    }
+                } else if !kotlin && t(ts, n) == "<" {
+                    let ge = paired(ts, n);
+                    if ge < par {
+                        method_generics = split(&ts[n + 1..ge], ",")
+                            .iter()
+                            .filter_map(|v| parse_generic_param_name(v))
+                            .collect();
+                        if ge + 1 < par - 1 {
+                            java_ret_start = ge + 1;
+                        }
+                    }
+                }
                 let mut after = end + 1;
                 let ty = if kotlin {
                     if t(ts, after) == ":" {
@@ -1652,7 +1684,7 @@ fn parse_tokens(
                         "Unit".into()
                     }
                 } else {
-                    joined(&ts[n..par - 1])
+                    joined(&ts[java_ret_start..par - 1])
                 };
                 while after < body_end && !matches!(t(ts, after), "{" | ";" | "=") {
                     if kotlin && ts[after].line > ts[end].line {
@@ -1726,6 +1758,7 @@ fn parse_tokens(
                         name,
                         ty,
                         annotations: anns,
+                        generics: method_generics,
                         params: split(&ts[par + 1..end], ",")
                             .iter()
                             .filter_map(|p| field(p, kotlin))
@@ -2000,21 +2033,31 @@ pub fn broken_source_summary(path: &str, source: &str, warning: String) -> Broke
         idx += 1;
     }
 
-    if (!kotlin || (simple_names.is_empty() && !saw_kotlin_top_level_non_type))
-        && let Some(stem) = path
-            .rsplit('/')
-            .next()
-            .and_then(|file| {
-                file.strip_suffix(".java")
-                    .or_else(|| file.strip_suffix(".kt"))
-            })
-            .filter(|stem| !stem.is_empty())
+    if let Some(stem) = path
+        .rsplit('/')
+        .next()
+        .and_then(|file| {
+            file.strip_suffix(".java")
+                .or_else(|| file.strip_suffix(".kt"))
+        })
+        .filter(|stem| !stem.is_empty())
     {
-        simple_names.insert(stem.to_string());
-        if package.is_empty() {
-            qualified_names.insert(stem.to_string());
-        } else {
-            qualified_names.insert(format!("{package}.{stem}"));
+        if !kotlin {
+            simple_names.insert(stem.to_string());
+            if package.is_empty() {
+                qualified_names.insert(stem.to_string());
+            } else {
+                qualified_names.insert(format!("{package}.{stem}"));
+            }
+        } else if !crate::schema::is_implicit_builtin_type(stem) {
+            if package.is_empty() {
+                qualified_names.insert(stem.to_string());
+            } else {
+                qualified_names.insert(format!("{package}.{stem}"));
+            }
+            if simple_names.is_empty() && !saw_kotlin_top_level_non_type {
+                simple_names.insert(stem.to_string());
+            }
         }
     }
 

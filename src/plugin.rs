@@ -3940,4 +3940,143 @@ mod tests {
         prepare_upload_confirmation(&h.invocation(), &selected)
             .expect("CleanBaseController selection scan should not be blocked");
     }
+
+    #[test]
+    fn broken_kotlin_file_with_preceding_helper_retains_filename_hint_for_explicit_import() {
+        for broken_dto in [
+            "package dto\nclass Helper {\n    val s = \"unterminated\n}\ndata class UserDto(val id: Long)\n",
+            "package dto\nfun helper() {\n    val s = \"unterminated\n}\ndata class UserDto(val id: Long)\n",
+        ] {
+            let h = openidea_plugin::mock::MockHost::install().with_capabilities(&[
+                "project.read",
+                "editor.read",
+                "storage",
+            ]);
+            h.add_file("src/dto/UserDto.kt", broken_dto);
+            h.add_file(
+                "src/api/ApiController.kt",
+                "package api\nimport dto.UserDto\n@RestController\n@RequestMapping(\"/api\")\nclass ApiController {\n    @GetMapping(\"/user\")\n    fun getUser(): UserDto = throw RuntimeException()\n}\n",
+            );
+            host::storage::set(
+                "config:/project",
+                &serde_json::to_string(&Config {
+                    project_id: "123".into(),
+                    ..Default::default()
+                })
+                .unwrap(),
+            )
+            .unwrap();
+
+            let export = scan(&h.invocation(), "project").unwrap();
+            assert_eq!(export.endpoints.len(), 1);
+            let id = export.endpoints[0].operation["operationId"]
+                .as_str()
+                .unwrap()
+                .to_owned();
+
+            let filtered = filter_export(export, &[id]).unwrap();
+            assert!(
+                filtered
+                    .warnings
+                    .iter()
+                    .any(|w| w.contains("src/dto/UserDto.kt")),
+                "filter_export should retain src/dto/UserDto.kt: {:?}",
+                filtered.warnings
+            );
+            assert!(prepare_upload_confirmation(&h.invocation(), &filtered).is_err());
+
+            h.select_paths(&["src/api/ApiController.kt"]);
+            let selected = scan(&h.invocation(), "selection").unwrap();
+            assert!(
+                selected
+                    .warnings
+                    .iter()
+                    .any(|w| w.contains("src/dto/UserDto.kt")),
+                "selection scan should retain src/dto/UserDto.kt: {:?}",
+                selected.warnings
+            );
+            assert!(prepare_upload_confirmation(&h.invocation(), &selected).is_err());
+        }
+    }
+
+    #[test]
+    fn generic_controller_and_method_type_params_are_not_matched_to_unrelated_broken_classes() {
+        let h = openidea_plugin::mock::MockHost::install().with_capabilities(&[
+            "project.read",
+            "editor.read",
+            "storage",
+        ]);
+        h.add_file("src/other/T.java", "package other;\npublic class T {\n");
+        h.add_file("src/other/K.java", "package other;\npublic class K {\n");
+        h.add_file(
+            "src/base/Base.java",
+            "package base;\npublic class Base<V> {\n    @GetMapping(\"/item\") public V getItem() { return null; }\n}\n",
+        );
+        h.add_file(
+            "src/api/ApiController.java",
+            "package api;\nimport base.Base;\n@RestController\n@RequestMapping(\"/api\")\npublic class ApiController<T> extends Base<T> {\n    @GetMapping(\"/ping\") public String ping() { return \"ok\"; }\n    @PostMapping(\"/echo\") public <K> String echo(@RequestBody K body) { return \"ok\"; }\n}\n",
+        );
+        host::storage::set(
+            "config:/project",
+            &serde_json::to_string(&Config {
+                project_id: "123".into(),
+                ..Default::default()
+            })
+            .unwrap(),
+        )
+        .unwrap();
+
+        let export = scan(&h.invocation(), "project").unwrap();
+        let ping_id = export
+            .endpoints
+            .iter()
+            .find(|ep| ep.path == "/api/ping")
+            .unwrap()
+            .operation["operationId"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        let all_ids: Vec<String> = export
+            .endpoints
+            .iter()
+            .filter(|ep| ep.file == "src/api/ApiController.java")
+            .map(|ep| ep.operation["operationId"].as_str().unwrap().to_owned())
+            .collect();
+        assert_eq!(all_ids.len(), 3);
+
+        let ping_filtered = filter_export(export.clone(), &[ping_id]).unwrap();
+        assert!(
+            ping_filtered.warnings.is_empty(),
+            "{:?}",
+            ping_filtered.warnings
+        );
+        prepare_upload_confirmation(&h.invocation(), &ping_filtered)
+            .expect("/api/ping should not be blocked by unrelated other/T.java or other/K.java");
+
+        let all_filtered = filter_export(export, &all_ids).unwrap();
+        assert!(
+            !all_filtered
+                .warnings
+                .iter()
+                .any(|w| w.contains("src/other/T.java") || w.contains("src/other/K.java")),
+            "controller endpoints should not attach unrelated T.java/K.java syntax errors: {:?}",
+            all_filtered.warnings
+        );
+        prepare_upload_confirmation(&h.invocation(), &all_filtered)
+            .expect("generic controller endpoints should not fail syntax gate");
+
+        h.select_paths(&["src/api/ApiController.java"]);
+        let selected = scan(&h.invocation(), "selection").unwrap();
+        assert_eq!(selected.endpoints.len(), 3);
+        assert!(
+            !selected
+                .warnings
+                .iter()
+                .any(|w| w.contains("src/other/T.java") || w.contains("src/other/K.java")),
+            "selection scan should not attach unrelated T.java/K.java syntax errors: {:?}",
+            selected.warnings
+        );
+        prepare_upload_confirmation(&h.invocation(), &selected)
+            .expect("selection scan on generic controller should not fail syntax gate");
+    }
 }

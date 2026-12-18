@@ -489,11 +489,13 @@ fn operation(
     class: &Class,
     declaration: &Class,
     m: &Method,
+    unbound_type_params: &BTreeSet<String>,
     schemas: &mut Schemas,
     path: &str,
     verb: &str,
 ) -> Value {
     schemas.begin_operation();
+    schemas.set_op_type_params(unbound_type_params);
     let title = crate::documentation::operation_title(m);
     let folder = crate::documentation::controller_title(class);
     let tags = crate::documentation::operation_tags(class, m);
@@ -1068,6 +1070,29 @@ struct EffectiveMethod<'a> {
     method: Method,
     is_inherited: bool,
     owner: &'a Class,
+    unbound_type_params: BTreeSet<String>,
+}
+
+fn collect_substituted_type_params(
+    ty: &Type,
+    bindings: &BTreeMap<String, Type>,
+    c: &Class,
+    index: &ClassIndex,
+    out: &mut BTreeSet<String>,
+) {
+    if let Some(subst) = bindings.get(&ty.name) {
+        if index.is_type_param(&subst.name, c) {
+            out.insert(subst.name.clone());
+        }
+        for arg in &subst.args {
+            if index.is_type_param(&arg.name, c) {
+                out.insert(arg.name.clone());
+            }
+        }
+    }
+    for arg in &ty.args {
+        collect_substituted_type_params(arg, bindings, c, index, out);
+    }
 }
 
 fn bound_type(
@@ -1089,6 +1114,17 @@ fn bound_type_with_broken(
 ) -> Type {
     if bindings.contains_key(&ty.name) {
         return ty.substitute(bindings);
+    }
+    if index.is_type_param(&ty.name, ctx) {
+        return Type {
+            name: ty.name.clone(),
+            args: ty
+                .args
+                .iter()
+                .map(|arg| bound_type_with_broken(arg, ctx, index, bindings, broken_warnings))
+                .collect(),
+            ..ty.clone()
+        };
     }
     let name = match index.resolve(&ty.name, ctx, true) {
         ResolveOutcome::Found(c) => c.qualified(),
@@ -1263,6 +1299,7 @@ fn effective_controller_with_broken<'a>(
                 method: m.clone(),
                 is_inherited: false,
                 owner: c,
+                unbound_type_params: m.generics.iter().cloned().collect(),
             });
             continue;
         }
@@ -1290,6 +1327,7 @@ fn effective_controller_with_broken<'a>(
             method: merged,
             is_inherited: false,
             owner,
+            unbound_type_params: m.generics.iter().cloned().collect(),
         });
     }
     for (parent, bindings) in &ancestors {
@@ -1300,6 +1338,23 @@ fn effective_controller_with_broken<'a>(
             {
                 continue;
             }
+            let mut unbound_type_params: BTreeSet<String> = pm.generics.iter().cloned().collect();
+            collect_substituted_type_params(
+                &Type::parse(&pm.ty),
+                bindings,
+                c,
+                index,
+                &mut unbound_type_params,
+            );
+            for p in &pm.params {
+                collect_substituted_type_params(
+                    &Type::parse(&p.ty),
+                    bindings,
+                    c,
+                    index,
+                    &mut unbound_type_params,
+                );
+            }
             let mut inherited = pm.clone();
             inherited.ty = Type::parse(&pm.ty).substitute(bindings).signature();
             for p in &mut inherited.params {
@@ -1309,6 +1364,7 @@ fn effective_controller_with_broken<'a>(
                 method: inherited,
                 is_inherited: true,
                 owner: parent,
+                unbound_type_params,
             });
         }
     }
@@ -1694,6 +1750,7 @@ pub fn generate_with_diagnostics(
                             &effective_class,
                             declaration,
                             m,
+                            &em.unbound_type_params,
                             &mut schemas,
                             &cleaned,
                             verb,

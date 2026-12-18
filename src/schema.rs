@@ -239,12 +239,51 @@ impl<'a> ClassIndex<'a> {
         ResolveOutcome::Found(c)
     }
 
+    pub(crate) fn is_type_param(&self, name: &str, ctx: &Class) -> bool {
+        if name.contains('.') {
+            return false;
+        }
+        if ctx.generics.iter().any(|g| g == name) {
+            return true;
+        }
+        let mut buf = String::new();
+        let mut enclosing = ctx.name.as_str();
+        loop {
+            buf.clear();
+            if !ctx.package.is_empty() {
+                buf.push_str(&ctx.package);
+                buf.push('.');
+            }
+            buf.push_str(enclosing);
+            if enclosing != ctx.name
+                && self
+                    .get_qualified(&buf)
+                    .is_some_and(|outer| outer.generics.iter().any(|g| g == name))
+            {
+                return true;
+            }
+            buf.push('.');
+            buf.push_str(name);
+            if self.get_qualified(&buf).is_some() || !self.broken_for_qualified(&buf).is_empty() {
+                return false;
+            }
+            match enclosing.rsplit_once('.') {
+                Some((parent, _)) => enclosing = parent,
+                None => break,
+            }
+        }
+        false
+    }
+
     pub(crate) fn resolve(
         &self,
         name: &str,
         ctx: &Class,
         respect_external: bool,
     ) -> ResolveOutcome<'a> {
+        if !name.contains('.') && ctx.generics.iter().any(|g| g == name) {
+            return ResolveOutcome::Missing;
+        }
         if name.contains('.') {
             if let Some(c) = self.get_qualified(name) {
                 return self.resolve_found_or_broken(c);
@@ -320,6 +359,14 @@ impl<'a> ClassIndex<'a> {
                 buf.push('.');
             }
             buf.push_str(enclosing);
+            if !name.contains('.')
+                && enclosing != ctx.name
+                && self
+                    .get_qualified(&buf)
+                    .is_some_and(|outer| outer.generics.iter().any(|g| g == name))
+            {
+                return ResolveOutcome::Missing;
+            }
             buf.push('.');
             buf.push_str(name);
             if let Some(c) = self.get_qualified(&buf) {
@@ -486,7 +533,7 @@ pub(crate) fn path_in_dir(path: &str, dir: &str) -> bool {
         || (path.starts_with(dir) && path.as_bytes().get(dir.len()) == Some(&b'/'))
 }
 
-fn is_implicit_builtin_type(name: &str) -> bool {
+pub(crate) fn is_implicit_builtin_type(name: &str) -> bool {
     matches!(
         name,
         "String"
@@ -571,7 +618,11 @@ fn broken_matches_qualified(broken: &source::BrokenSource, qualified: &str) -> b
         }
         if broken.package.is_empty() {
             let rel = candidate.replace('.', "/");
+            let simple = candidate.rsplit('.').next().unwrap_or(candidate);
             for ext in ["java", "kt"] {
+                if ext == "kt" && is_implicit_builtin_type(simple) {
+                    continue;
+                }
                 let suffix = format!("/{rel}.{ext}");
                 if broken.path == format!("{rel}.{ext}") || broken.path.ends_with(&suffix) {
                     return true;
@@ -601,6 +652,7 @@ pub struct Schemas<'a> {
     pub op_warnings: BTreeSet<String>,
     pub op_notices: BTreeSet<String>,
     pub op_touched: BTreeSet<String>,
+    op_type_params: BTreeSet<String>,
     types: BTreeMap<String, Type>,
     project: crate::project::ProjectContext,
     pub(crate) index: ClassIndex<'a>,
@@ -631,6 +683,7 @@ impl<'a> Schemas<'a> {
             op_warnings: BTreeSet::new(),
             op_notices: BTreeSet::new(),
             op_touched: BTreeSet::new(),
+            op_type_params: BTreeSet::new(),
             types: BTreeMap::new(),
             project: project.clone(),
             index: ClassIndex::with_broken(classes, broken_sources),
@@ -659,6 +712,10 @@ impl<'a> Schemas<'a> {
         self.op_warnings.clear();
         self.op_notices.clear();
         self.op_touched.clear();
+        self.op_type_params.clear();
+    }
+    pub(crate) fn set_op_type_params(&mut self, params: &BTreeSet<String>) {
+        self.op_type_params = params.clone();
     }
     pub fn warn(&mut self, msg: String) {
         self.warnings.insert(msg.clone());
@@ -683,6 +740,10 @@ impl<'a> Schemas<'a> {
         }
     }
     pub fn resolve(&mut self, name: &str, ctx: &Class) -> Option<&'a Class> {
+        if self.active_stack.is_empty() && !name.contains('.') && self.op_type_params.contains(name)
+        {
+            return None;
+        }
         match self.index.resolve(name, ctx, true) {
             ResolveOutcome::Found(c) => Some(c),
             ResolveOutcome::Ambiguous(candidates) => {
@@ -703,27 +764,35 @@ impl<'a> Schemas<'a> {
         }
     }
     fn canonical(&mut self, ty: &Type, ctx: &Class) -> Type {
-        let name = match self.index.resolve(&ty.name, ctx, true) {
-            ResolveOutcome::Found(c) => c.qualified(),
-            ResolveOutcome::Ambiguous(candidates) => {
-                self.warn(format!(
-                    "类型 {} 存在歧义（{}）：{}，未选择任一模型",
-                    ty.name,
-                    ctx.path,
-                    candidates.into_iter().collect::<Vec<_>>().join("、")
-                ));
-                Self::external_name(&ty.name, ctx)
-            }
-            ResolveOutcome::Broken {
-                warnings,
-                qualified,
-            } => {
-                for w in warnings {
-                    self.warn(w);
+        let name = if (self.active_stack.is_empty()
+            && !ty.name.contains('.')
+            && self.op_type_params.contains(&ty.name))
+            || self.index.is_type_param(&ty.name, ctx)
+        {
+            ty.name.clone()
+        } else {
+            match self.index.resolve(&ty.name, ctx, true) {
+                ResolveOutcome::Found(c) => c.qualified(),
+                ResolveOutcome::Ambiguous(candidates) => {
+                    self.warn(format!(
+                        "类型 {} 存在歧义（{}）：{}，未选择任一模型",
+                        ty.name,
+                        ctx.path,
+                        candidates.into_iter().collect::<Vec<_>>().join("、")
+                    ));
+                    Self::external_name(&ty.name, ctx)
                 }
-                qualified.unwrap_or_else(|| Self::external_name(&ty.name, ctx))
+                ResolveOutcome::Broken {
+                    warnings,
+                    qualified,
+                } => {
+                    for w in warnings {
+                        self.warn(w);
+                    }
+                    qualified.unwrap_or_else(|| Self::external_name(&ty.name, ctx))
+                }
+                ResolveOutcome::Missing => Self::external_name(&ty.name, ctx),
             }
-            ResolveOutcome::Missing => Self::external_name(&ty.name, ctx),
         };
         Type {
             name,
