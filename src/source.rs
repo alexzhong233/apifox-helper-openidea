@@ -1918,26 +1918,10 @@ pub fn broken_source_summary(path: &str, source: &str, warning: String) -> Broke
 
     let mut simple_names = BTreeSet::new();
     let mut qualified_names = BTreeSet::new();
-    if let Some(stem) = path
-        .rsplit('/')
-        .next()
-        .and_then(|file| {
-            file.strip_suffix(".java")
-                .or_else(|| file.strip_suffix(".kt"))
-        })
-        .filter(|stem| !stem.is_empty())
-    {
-        simple_names.insert(stem.to_string());
-        if package.is_empty() {
-            qualified_names.insert(stem.to_string());
-        } else {
-            qualified_names.insert(format!("{package}.{stem}"));
-        }
-    }
-
     let mut depth = 0usize;
     let mut enclosing: Vec<(String, usize)> = Vec::new();
     let mut pending_type: Option<String> = None;
+    let mut saw_kotlin_top_level_non_type = false;
     let mut idx = 0;
     while idx < ts.len() {
         let tok = t(&ts, idx);
@@ -2002,11 +1986,36 @@ pub fn broken_source_summary(path: &str, source: &str, warning: String) -> Broke
                 pending_type = None;
             }
             ";" | "fun" | "val" | "var" | "import" | "package" | "typealias" => {
+                if kotlin
+                    && depth == 0
+                    && enclosing.is_empty()
+                    && matches!(tok, "fun" | "val" | "var" | "typealias")
+                {
+                    saw_kotlin_top_level_non_type = true;
+                }
                 pending_type = None;
             }
             _ => (),
         }
         idx += 1;
+    }
+
+    if (!kotlin || (simple_names.is_empty() && !saw_kotlin_top_level_non_type))
+        && let Some(stem) = path
+            .rsplit('/')
+            .next()
+            .and_then(|file| {
+                file.strip_suffix(".java")
+                    .or_else(|| file.strip_suffix(".kt"))
+            })
+            .filter(|stem| !stem.is_empty())
+    {
+        simple_names.insert(stem.to_string());
+        if package.is_empty() {
+            qualified_names.insert(stem.to_string());
+        } else {
+            qualified_names.insert(format!("{package}.{stem}"));
+        }
     }
 
     BrokenSource {

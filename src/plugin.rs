@@ -3872,4 +3872,72 @@ mod tests {
         prepare_upload_confirmation(&h.invocation(), &clean_filtered)
             .expect("clean controller should not be blocked by Outer/KtOuter");
     }
+
+    #[test]
+    fn implicit_platform_types_are_not_blocked_by_unrelated_broken_kotlin_utility_or_other_pkg_class()
+     {
+        let h = openidea_plugin::mock::MockHost::install().with_capabilities(&[
+            "project.read",
+            "editor.read",
+            "storage",
+        ]);
+        h.add_file(
+            "src/unrelated/String.kt",
+            "package unrelated\nfun String.trimSafe(x: Int",
+        );
+        h.add_file(
+            "src/api/String.kt",
+            "package api\nfun String.localHelper(x: Int",
+        );
+        h.add_file(
+            "src/unrelated/List.java",
+            "package unrelated;\npublic class List {",
+        );
+        h.add_file(
+            "src/unrelated/LocalDate.java",
+            "package unrelated;\npublic class LocalDate {",
+        );
+        h.add_file(
+            "src/common/BaseController.java",
+            "package common;\npublic class BaseController<T> {\n    @GetMapping(\"/base\") public T get() { return null; }\n}\n",
+        );
+        h.add_file(
+            "src/common/R.java",
+            "package common;\npublic class R<T> { public T data; }\n",
+        );
+        h.add_file(
+            "src/api/CleanBaseController.java",
+            "package api;\nimport common.BaseController;\nimport common.R;\nimport java.time.*;\n@RestController\npublic class CleanBaseController extends BaseController<String> {\n    @GetMapping(\"/wrap\") public R<String> wrap() { return null; }\n    @GetMapping(\"/list\") public List<String> list() { return null; }\n    @GetMapping(\"/date\") public LocalDate date() { return null; }\n}\n",
+        );
+        host::storage::set(
+            "config:/project",
+            &serde_json::to_string(&Config {
+                project_id: "123".into(),
+                ..Default::default()
+            })
+            .unwrap(),
+        )
+        .unwrap();
+
+        let export = scan(&h.invocation(), "project").unwrap();
+        let ids: Vec<String> = export
+            .endpoints
+            .iter()
+            .filter(|ep| ep.file == "src/api/CleanBaseController.java")
+            .map(|ep| ep.operation["operationId"].as_str().unwrap().to_owned())
+            .collect();
+        assert_eq!(ids.len(), 4);
+
+        let filtered = filter_export(export, &ids).unwrap();
+        assert!(filtered.warnings.is_empty(), "{:?}", filtered.warnings);
+        prepare_upload_confirmation(&h.invocation(), &filtered)
+            .expect("CleanBaseController filter_export should not be blocked by utility String.kt or unrelated List/LocalDate");
+
+        h.select_paths(&["src/api/CleanBaseController.java"]);
+        let selected = scan(&h.invocation(), "selection").unwrap();
+        assert_eq!(selected.endpoints.len(), 4);
+        assert!(selected.warnings.is_empty(), "{:?}", selected.warnings);
+        prepare_upload_confirmation(&h.invocation(), &selected)
+            .expect("CleanBaseController selection scan should not be blocked");
+    }
 }

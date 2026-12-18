@@ -441,25 +441,27 @@ impl<'a> ClassIndex<'a> {
         if respect_external && external != name {
             return ResolveOutcome::Missing;
         }
-        let mut broken_simple = BTreeSet::new();
-        let mut broken_simple_qualified = None;
-        for b in self.broken_sources {
-            if b.simple_names.contains(name) {
-                broken_simple.insert(b.warning.clone());
-                if broken_simple_qualified.is_none() {
-                    broken_simple_qualified = Some(if b.package.is_empty() {
-                        name.to_string()
-                    } else {
-                        format!("{}.{name}", b.package)
-                    });
+        if !is_implicit_builtin_type(name) {
+            let mut broken_simple = BTreeSet::new();
+            let mut broken_simple_qualified = None;
+            for b in self.broken_sources {
+                if b.simple_names.contains(name) {
+                    broken_simple.insert(b.warning.clone());
+                    if broken_simple_qualified.is_none() {
+                        broken_simple_qualified = Some(if b.package.is_empty() {
+                            name.to_string()
+                        } else {
+                            format!("{}.{name}", b.package)
+                        });
+                    }
                 }
             }
-        }
-        if !broken_simple.is_empty() {
-            return ResolveOutcome::Broken {
-                warnings: broken_simple.into_iter().collect(),
-                qualified: broken_simple_qualified,
-            };
+            if !broken_simple.is_empty() {
+                return ResolveOutcome::Broken {
+                    warnings: broken_simple.into_iter().collect(),
+                    qualified: broken_simple_qualified,
+                };
+            }
         }
         let Some(indices) = self.by_simple.get(name) else {
             return ResolveOutcome::Missing;
@@ -482,6 +484,83 @@ pub(crate) fn path_in_dir(path: &str, dir: &str) -> bool {
     dir.is_empty()
         || path == dir
         || (path.starts_with(dir) && path.as_bytes().get(dir.len()) == Some(&b'/'))
+}
+
+fn is_implicit_builtin_type(name: &str) -> bool {
+    matches!(
+        name,
+        "String"
+            | "char"
+            | "Character"
+            | "Char"
+            | "CharSequence"
+            | "int"
+            | "Integer"
+            | "Int"
+            | "short"
+            | "Short"
+            | "byte"
+            | "Byte"
+            | "long"
+            | "Long"
+            | "BigInteger"
+            | "float"
+            | "Float"
+            | "double"
+            | "Double"
+            | "BigDecimal"
+            | "Number"
+            | "boolean"
+            | "Boolean"
+            | "Object"
+            | "Any"
+            | "void"
+            | "Void"
+            | "Unit"
+            | "?"
+            | "Throwable"
+            | "Exception"
+            | "RuntimeException"
+            | "Error"
+            | "Enum"
+            | "Class"
+            | "Comparable"
+            | "Iterable"
+            | "AutoCloseable"
+            | "Cloneable"
+            | "Serializable"
+            | "List"
+            | "Set"
+            | "Collection"
+            | "ArrayList"
+            | "LinkedList"
+            | "Array"
+            | "Sequence"
+            | "MutableList"
+            | "MutableSet"
+            | "Map"
+            | "HashMap"
+            | "LinkedHashMap"
+            | "TreeMap"
+            | "SortedMap"
+            | "AbstractMap"
+            | "ConcurrentHashMap"
+            | "MutableMap"
+            | "Optional"
+            | "UUID"
+            | "MultipartFile"
+            | "File"
+            | "InputStream"
+            | "ResponseEntity"
+            | "HttpEntity"
+            | "Mono"
+            | "Flux"
+            | "CompletionStage"
+            | "CompletableFuture"
+            | "DeferredResult"
+            | "Callable"
+            | "Pair"
+    ) || temporal_format(name).is_some()
 }
 
 fn broken_matches_qualified(broken: &source::BrokenSource, qualified: &str) -> bool {

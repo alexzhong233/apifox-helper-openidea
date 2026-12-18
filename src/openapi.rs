@@ -1090,7 +1090,7 @@ fn bound_type_with_broken(
     if bindings.contains_key(&ty.name) {
         return ty.substitute(bindings);
     }
-    let name = match index.resolve(&ty.name, ctx, false) {
+    let name = match index.resolve(&ty.name, ctx, true) {
         ResolveOutcome::Found(c) => c.qualified(),
         ResolveOutcome::Broken {
             warnings,
