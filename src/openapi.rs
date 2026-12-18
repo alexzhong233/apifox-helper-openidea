@@ -842,7 +842,7 @@ fn find_constant_in_hierarchy<'a>(
         } else {
             format!("{}.{parent_name}", ctx.package)
         };
-        match index.resolve_qualified(&candidate) {
+        match index.resolve_qualified(&candidate, ctx) {
             ResolveOutcome::Found(parent) => {
                 if let Some(found) = find_constant_in_hierarchy(name, parent, index, seen, broken) {
                     return Some(found);
@@ -923,7 +923,7 @@ fn find_constant<'a>(
             .filter_map(|imp| imp.strip_suffix(&suffix))
         {
             explicit |= suffix != ".*";
-            match index.resolve_qualified(holder_name) {
+            match index.resolve_qualified(holder_name, ctx) {
                 ResolveOutcome::Found(holder) => {
                     if let Some((owner, value)) = find_constant_in_hierarchy(
                         ident,

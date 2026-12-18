@@ -599,12 +599,20 @@ fn doc(s: &str) -> String {
         .to_string()
 }
 fn parse_generic_param_name(tokens: &[Token], kotlin: bool) -> Option<String> {
-    let (_, _, mut i) = prefix(tokens, 0);
-    if kotlin {
-        while matches!(t(tokens, i), "in" | "out" | "reified")
+    let mut i = 0;
+    while i < tokens.len() {
+        if t(tokens, i).starts_with("/**") {
+            i += 1;
+        } else if t(tokens, i) == "@" {
+            let (_, next) = parse_annotation(tokens, i);
+            i = next.max(i + 1);
+        } else if kotlin
+            && matches!(t(tokens, i), "in" | "out" | "reified")
             && !matches!(t(tokens, i + 1), "" | ":" | "," | ">")
         {
             i += 1;
+        } else {
+            break;
         }
     }
     let name = t(tokens, i);

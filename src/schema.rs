@@ -217,10 +217,14 @@ pub(crate) enum ResolveOutcome<'a> {
     Missing,
 }
 
+pub(crate) fn source_module_path(path: &str) -> &str {
+    path.rsplit_once("/src/").map_or("", |(prefix, _)| prefix)
+}
+
 pub(crate) struct ClassIndex<'a> {
     classes: &'a [Class],
     qualified: Vec<String>,
-    by_qualified: HashMap<String, usize>,
+    by_qualified: HashMap<String, Vec<usize>>,
     by_simple: HashMap<&'a str, Vec<usize>>,
     broken_sources: &'a [source::BrokenSource],
 }
@@ -235,11 +239,11 @@ impl<'a> ClassIndex<'a> {
         broken_sources: &'a [source::BrokenSource],
     ) -> Self {
         let mut qualified = Vec::with_capacity(classes.len());
-        let mut by_qualified = HashMap::with_capacity(classes.len());
+        let mut by_qualified: HashMap<String, Vec<usize>> = HashMap::with_capacity(classes.len());
         let mut by_simple: HashMap<&'a str, Vec<usize>> = HashMap::with_capacity(classes.len());
         for (idx, class) in classes.iter().enumerate() {
             let q = class.qualified();
-            by_qualified.entry(q.clone()).or_insert(idx);
+            by_qualified.entry(q.clone()).or_default().push(idx);
             qualified.push(q);
             by_simple.entry(class.name.as_str()).or_default().push(idx);
         }
@@ -252,13 +256,23 @@ impl<'a> ClassIndex<'a> {
         }
     }
 
-    fn get_qualified(&self, q: &str) -> Option<&'a Class> {
-        self.by_qualified.get(q).map(|&idx| &self.classes[idx])
+    fn get_qualified_for(&self, q: &str, ctx: &Class) -> Option<&'a Class> {
+        let indices = self.by_qualified.get(q)?;
+        let ctx_mod = source_module_path(&ctx.path);
+        indices
+            .iter()
+            .find(|&&idx| {
+                let c = &self.classes[idx];
+                !c.is_external && source_module_path(&c.path) == ctx_mod
+            })
+            .or_else(|| indices.iter().find(|&&idx| !self.classes[idx].is_external))
+            .or_else(|| indices.first())
+            .map(|&idx| &self.classes[idx])
     }
 
-    pub(crate) fn resolve_qualified(&self, q: &str) -> ResolveOutcome<'a> {
-        if let Some(c) = self.get_qualified(q) {
-            return self.resolve_found_or_broken(c);
+    pub(crate) fn resolve_qualified(&self, q: &str, ctx: &Class) -> ResolveOutcome<'a> {
+        if let Some(c) = self.get_qualified_for(q, ctx) {
+            return self.resolve_found_or_broken(c, ctx);
         }
         let broken = self.broken_for_qualified(q, true);
         if !broken.is_empty() {
@@ -274,9 +288,13 @@ impl<'a> ClassIndex<'a> {
         self.by_qualified.contains_key(q)
     }
 
-    fn has_workspace_qualified(&self, qualified: &str) -> bool {
-        self.get_qualified(qualified)
-            .is_some_and(|c| !c.is_external)
+    fn has_workspace_qualified_in_module(&self, qualified: &str, module: &str) -> bool {
+        self.by_qualified.get(qualified).is_some_and(|indices| {
+            indices.iter().any(|&idx| {
+                let c = &self.classes[idx];
+                !c.is_external && source_module_path(&c.path) == module
+            })
+        })
     }
 
     fn broken_matches_qualified(
@@ -285,12 +303,13 @@ impl<'a> ClassIndex<'a> {
         qualified: &str,
         allow_inferred: bool,
     ) -> bool {
+        let broken_mod = source_module_path(&broken.path);
         let mut candidate = qualified;
         loop {
             if broken.qualified_names.contains(candidate) {
                 return true;
             }
-            if allow_inferred && !self.has_workspace_qualified(candidate) {
+            if allow_inferred && !self.has_workspace_qualified_in_module(candidate, broken_mod) {
                 if broken.hint_qualified_names.contains(candidate)
                     || broken.recovery_qualified_names.contains(candidate)
                 {
@@ -334,7 +353,28 @@ impl<'a> ClassIndex<'a> {
             .collect()
     }
 
-    fn resolve_found_or_broken(&self, c: &'a Class) -> ResolveOutcome<'a> {
+    fn broken_for_qualified_in_module(
+        &self,
+        qualified: &str,
+        module: &str,
+        allow_inferred: bool,
+    ) -> Vec<String> {
+        if self.broken_sources.is_empty() || qualified.is_empty() {
+            return Vec::new();
+        }
+        self.broken_sources
+            .iter()
+            .filter(|b| {
+                source_module_path(&b.path) == module
+                    && self.broken_matches_qualified(b, qualified, allow_inferred)
+            })
+            .map(|b| b.warning.clone())
+            .collect::<BTreeSet<_>>()
+            .into_iter()
+            .collect()
+    }
+
+    fn resolve_found_or_broken(&self, c: &'a Class, ctx: &Class) -> ResolveOutcome<'a> {
         if c.is_external {
             let qualified = c.qualified();
             let warnings = self.broken_for_qualified(&qualified, true);
@@ -343,6 +383,18 @@ impl<'a> ClassIndex<'a> {
                     warnings,
                     qualified: Some(qualified),
                 };
+            }
+        } else {
+            let ctx_mod = source_module_path(&ctx.path);
+            if source_module_path(&c.path) != ctx_mod {
+                let qualified = c.qualified();
+                let warnings = self.broken_for_qualified_in_module(&qualified, ctx_mod, true);
+                if !warnings.is_empty() {
+                    return ResolveOutcome::Broken {
+                        warnings,
+                        qualified: Some(qualified),
+                    };
+                }
             }
         }
         ResolveOutcome::Found(c)
@@ -366,14 +418,14 @@ impl<'a> ClassIndex<'a> {
             buf.push_str(enclosing);
             if enclosing != ctx.name
                 && self
-                    .get_qualified(&buf)
+                    .get_qualified_for(&buf, ctx)
                     .is_some_and(|outer| outer.generics.iter().any(|g| same_type_param(g, name)))
             {
                 return true;
             }
             buf.push('.');
             buf.push_str(name);
-            if self.get_qualified(&buf).is_some()
+            if self.get_qualified_for(&buf, ctx).is_some()
                 || !self.broken_for_qualified(&buf, false).is_empty()
             {
                 return false;
@@ -398,7 +450,7 @@ impl<'a> ClassIndex<'a> {
                 buf.push('.');
             }
             buf.push_str(enclosing);
-            if let Some(outer) = self.get_qualified(&buf) {
+            if let Some(outer) = self.get_qualified_for(&buf, ctx) {
                 for g in &outer.generics {
                     if self.is_type_param(g, ctx) {
                         params.insert(g.clone());
@@ -416,8 +468,8 @@ impl<'a> ClassIndex<'a> {
         respect_external: bool,
     ) -> ResolveOutcome<'a> {
         if name.contains('.') {
-            if let Some(c) = self.get_qualified(name) {
-                return self.resolve_found_or_broken(c);
+            if let Some(c) = self.get_qualified_for(name, ctx) {
+                return self.resolve_found_or_broken(c, ctx);
             }
             let broken = self.broken_for_qualified(name, true);
             if !broken.is_empty() {
@@ -430,8 +482,8 @@ impl<'a> ClassIndex<'a> {
                 match self.resolve(head, ctx, false) {
                     ResolveOutcome::Found(outer) => {
                         let candidate = format!("{}.{tail}", outer.qualified());
-                        if let Some(c) = self.get_qualified(&candidate) {
-                            return self.resolve_found_or_broken(c);
+                        if let Some(c) = self.get_qualified_for(&candidate, ctx) {
+                            return self.resolve_found_or_broken(c, ctx);
                         }
                         let broken = self.broken_for_qualified(&candidate, true);
                         if !broken.is_empty() {
@@ -458,8 +510,8 @@ impl<'a> ClassIndex<'a> {
                     .filter(|i| !i.ends_with(".*") && i.rsplit('.').next() == Some(head))
                 {
                     let candidate = format!("{imp}.{tail}");
-                    if let Some(c) = self.get_qualified(&candidate) {
-                        return self.resolve_found_or_broken(c);
+                    if let Some(c) = self.get_qualified_for(&candidate, ctx) {
+                        return self.resolve_found_or_broken(c, ctx);
                     }
                     let broken: Vec<String> = self
                         .broken_sources
@@ -492,8 +544,8 @@ impl<'a> ClassIndex<'a> {
             buf.push_str(enclosing);
             buf.push('.');
             buf.push_str(name);
-            if let Some(c) = self.get_qualified(&buf) {
-                return self.resolve_found_or_broken(c);
+            if let Some(c) = self.get_qualified_for(&buf, ctx) {
+                return self.resolve_found_or_broken(c, ctx);
             }
             let broken = self.broken_for_qualified(&buf, false);
             if !broken.is_empty() {
@@ -518,8 +570,8 @@ impl<'a> ClassIndex<'a> {
             return if explicit.len() > 1 {
                 ResolveOutcome::Ambiguous(explicit.into_iter().map(str::to_owned).collect())
             } else if let Some(w) = explicit.first() {
-                if let Some(c) = self.get_qualified(w) {
-                    self.resolve_found_or_broken(c)
+                if let Some(c) = self.get_qualified_for(w, ctx) {
+                    self.resolve_found_or_broken(c, ctx)
                 } else {
                     let broken = self.broken_for_qualified(w, true);
                     if !broken.is_empty() {
@@ -541,13 +593,18 @@ impl<'a> ClassIndex<'a> {
             buf.push('.');
         }
         buf.push_str(name);
-        if let Some(c) = self.get_qualified(&buf) {
-            return self.resolve_found_or_broken(c);
+        if let Some(c) = self.get_qualified_for(&buf, ctx) {
+            return self.resolve_found_or_broken(c, ctx);
         }
+        let ctx_mod = source_module_path(&ctx.path);
         let broken_same_pkg: Vec<String> = self
             .broken_sources
             .iter()
-            .filter(|b| self.broken_matches_qualified(b, &buf, false))
+            .filter(|b| {
+                (!self.has_workspace_qualified_in_module(&buf, ctx_mod)
+                    || source_module_path(&b.path) == ctx_mod)
+                    && self.broken_matches_qualified(b, &buf, false)
+            })
             .map(|b| b.warning.clone())
             .collect::<BTreeSet<_>>()
             .into_iter()
@@ -577,7 +634,10 @@ impl<'a> ClassIndex<'a> {
                 wildcard.insert(buf.clone());
             }
             for b in self.broken_sources {
-                if self.broken_matches_qualified(b, &buf, false) {
+                if (!self.has_workspace_qualified_in_module(&buf, ctx_mod)
+                    || source_module_path(&b.path) == ctx_mod)
+                    && self.broken_matches_qualified(b, &buf, false)
+                {
                     broken_wildcard.insert(b.warning.clone());
                     if broken_wildcard_qualified.is_none() {
                         broken_wildcard_qualified = Some(buf.clone());
@@ -594,8 +654,11 @@ impl<'a> ClassIndex<'a> {
         if !wildcard.is_empty() {
             return if wildcard.len() > 1 {
                 ResolveOutcome::Ambiguous(wildcard)
-            } else if let Some(c) = wildcard.first().and_then(|w| self.get_qualified(w)) {
-                self.resolve_found_or_broken(c)
+            } else if let Some(c) = wildcard
+                .first()
+                .and_then(|w| self.get_qualified_for(w, ctx))
+            {
+                self.resolve_found_or_broken(c, ctx)
             } else {
                 ResolveOutcome::Missing
             };
@@ -671,8 +734,11 @@ impl<'a> ClassIndex<'a> {
             .collect();
         if candidates.len() > 1 {
             ResolveOutcome::Ambiguous(candidates)
-        } else if let Some(c) = candidates.first().and_then(|w| self.get_qualified(w)) {
-            self.resolve_found_or_broken(c)
+        } else if let Some(c) = candidates
+            .first()
+            .and_then(|w| self.get_qualified_for(w, ctx))
+        {
+            self.resolve_found_or_broken(c, ctx)
         } else {
             ResolveOutcome::Missing
         }

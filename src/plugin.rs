@@ -4494,4 +4494,135 @@ mod tests {
             "selection scan on Controller should not be blocked by api/UserDto.kt utility hint",
         );
     }
+
+    #[test]
+    fn multi_module_broken_dto_blocks_own_module_without_blocking_sibling_module() {
+        let h = openidea_plugin::mock::MockHost::install().with_capabilities(&[
+            "project.read",
+            "editor.read",
+            "storage",
+        ]);
+        h.add_file(
+            "module-a/src/main/java/dto/UserDto.java",
+            "package dto;\npublic class UserDto {\n",
+        );
+        h.add_file(
+            "module-b/src/main/java/dto/UserDto.java",
+            "package dto;\npublic class UserDto { public String fromB; }\n",
+        );
+        h.add_file(
+            "module-a/src/main/java/api/AController.java",
+            "package api;\nimport dto.UserDto;\n@RestController\n@RequestMapping(\"/a\")\npublic class AController {\n    @GetMapping(\"/user\") public UserDto getUser() { return null; }\n}\n",
+        );
+        h.add_file(
+            "module-b/src/main/java/api/BController.java",
+            "package api;\nimport dto.*;\n@RestController\n@RequestMapping(\"/b\")\npublic class BController {\n    @GetMapping(\"/user\") public UserDto getUser() { return null; }\n}\n",
+        );
+        host::storage::set(
+            "config:/project",
+            &serde_json::to_string(&Config {
+                project_id: "123".into(),
+                ..Default::default()
+            })
+            .unwrap(),
+        )
+        .unwrap();
+
+        let export = scan(&h.invocation(), "project").unwrap();
+        let id_for = |file: &str| {
+            export
+                .endpoints
+                .iter()
+                .find(|ep| ep.file == file)
+                .unwrap()
+                .operation["operationId"]
+                .as_str()
+                .unwrap()
+                .to_owned()
+        };
+
+        let a_filtered = filter_export(
+            export.clone(),
+            &[id_for("module-a/src/main/java/api/AController.java")],
+        )
+        .unwrap();
+        assert!(
+            a_filtered
+                .warnings
+                .iter()
+                .any(|w| w.contains("module-a/src/main/java/dto/UserDto.java")),
+            "AController filter_export should retain module-a broken UserDto: {:?}",
+            a_filtered.warnings
+        );
+        assert!(prepare_upload_confirmation(&h.invocation(), &a_filtered).is_err());
+
+        h.select_paths(&["module-a/src/main/java/api/AController.java"]);
+        let a_selected = scan(&h.invocation(), "selection").unwrap();
+        assert!(
+            a_selected
+                .warnings
+                .iter()
+                .any(|w| w.contains("module-a/src/main/java/dto/UserDto.java")),
+            "AController selection scan should retain module-a broken UserDto: {:?}",
+            a_selected.warnings
+        );
+        assert!(prepare_upload_confirmation(&h.invocation(), &a_selected).is_err());
+
+        let b_id = id_for("module-b/src/main/java/api/BController.java");
+        let b_filtered = filter_export(export, &[b_id]).unwrap();
+        assert!(b_filtered.warnings.is_empty(), "{:?}", b_filtered.warnings);
+        prepare_upload_confirmation(&h.invocation(), &b_filtered)
+            .expect("BController filter_export should not be blocked by module-a UserDto");
+        let schemas = b_filtered.document["components"]["schemas"]
+            .as_object()
+            .expect("components.schemas should be an object");
+        let user_dto = schemas.get("UserDto").expect("UserDto schema should exist");
+        assert_eq!(user_dto["properties"]["fromB"]["type"], "string");
+
+        h.select_paths(&["module-b/src/main/java/api/BController.java"]);
+        let b_selected = scan(&h.invocation(), "selection").unwrap();
+        assert!(b_selected.warnings.is_empty(), "{:?}", b_selected.warnings);
+        prepare_upload_confirmation(&h.invocation(), &b_selected)
+            .expect("BController selection scan should not be blocked by module-a UserDto");
+    }
+
+    #[test]
+    fn java_generic_parameter_named_open_is_preserved() {
+        let h = openidea_plugin::mock::MockHost::install().with_capabilities(&[
+            "project.read",
+            "editor.read",
+            "storage",
+        ]);
+        h.add_file(
+            "src/Box.java",
+            "public class Box<open> { public java.util.List<open> values; }\n",
+        );
+        h.add_file(
+            "src/BoxController.java",
+            "@RestController\n@RequestMapping(\"/box\")\npublic class BoxController {\n    @GetMapping(\"/open\") public Box<String> getOpen() { return null; }\n}\n",
+        );
+        host::storage::set(
+            "config:/project",
+            &serde_json::to_string(&Config {
+                project_id: "123".into(),
+                ..Default::default()
+            })
+            .unwrap(),
+        )
+        .unwrap();
+
+        let export = scan(&h.invocation(), "project").unwrap();
+        assert!(export.warnings.is_empty(), "{:?}", export.warnings);
+        let schemas = export.document["components"]["schemas"]
+            .as_object()
+            .expect("components.schemas should be an object");
+        let box_schema = schemas
+            .get("BoxString")
+            .expect("BoxString schema should exist");
+        assert_eq!(box_schema["properties"]["values"]["type"], "array");
+        assert_eq!(
+            box_schema["properties"]["values"]["items"]["type"],
+            "string"
+        );
+    }
 }
