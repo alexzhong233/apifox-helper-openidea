@@ -3471,6 +3471,10 @@ mod tests {
             "package dto\nclass First {\n    fun broken() {\n        val a = 1\n}\nclass Second {\n    class Inner(val y: Int)\n}\n",
         );
         h.add_file(
+            "src/dto/OuterSemi.kt",
+            "package dto\nclass SemiOuter(val f: () -> Unit = { println(\"x\"); }) {\n    class SemiNested(val x: Int\n",
+        );
+        h.add_file(
             "src/web/UserDtoController.java",
             "package web;\nimport dto.UserDto;\n@RestController\npublic class UserDtoController {\n    @GetMapping(\"/u\") public UserDto u() { return null; }\n}\n",
         );
@@ -3481,6 +3485,10 @@ mod tests {
         h.add_file(
             "src/web/SecondInnerController.java",
             "package web;\nimport dto.Second.Inner;\n@RestController\npublic class SecondInnerController {\n    @GetMapping(\"/i\") public Inner i() { return null; }\n}\n",
+        );
+        h.add_file(
+            "src/web/SemiNestedController.java",
+            "package web;\nimport dto.SemiOuter.SemiNested;\n@RestController\npublic class SemiNestedController {\n    @GetMapping(\"/s\") public SemiNested s() { return null; }\n}\n",
         );
         host::storage::set(
             "config:/project",
@@ -3512,6 +3520,7 @@ mod tests {
                 "src/web/SecondInnerController.java",
                 "src/dto/UnclosedFirst.kt",
             ),
+            ("src/web/SemiNestedController.java", "src/dto/OuterSemi.kt"),
         ] {
             let filtered = filter_export(export.clone(), &[id_for(controller)]).unwrap();
             assert!(
@@ -3530,5 +3539,79 @@ mod tests {
             );
             assert!(prepare_upload_confirmation(&h.invocation(), &selected).is_err());
         }
+    }
+
+    #[test]
+    fn broken_static_route_constant_is_not_resolved_from_external_or_fallback_holder() {
+        let mut stale_external = source::parse(
+            "external/routing/Routes.java",
+            "package routing;\npublic class Routes {\n    public static final String BASE = \"/stale\";\n}\n",
+        )
+        .pop()
+        .unwrap();
+        stale_external.is_external = true;
+
+        let fallback = source::parse(
+            "src/fallback/Defaults.java",
+            "package fallback;\npublic class Defaults {\n    public static final String BASE = \"/fallback\";\n}\n",
+        )
+        .pop()
+        .unwrap();
+
+        let ctrl_explicit = source::parse(
+            "src/web/ExplicitRouteController.java",
+            "package web;\nimport static routing.Routes.BASE;\n@RestController\npublic class ExplicitRouteController {\n    @GetMapping(BASE) public String ok() { return \"ok\"; }\n}\n",
+        )
+        .pop()
+        .unwrap();
+
+        let ctrl_wildcard = source::parse(
+            "src/web/WildcardRouteController.java",
+            "package web;\nimport static routing.Routes.*;\nimport static fallback.Defaults.*;\n@RestController\npublic class WildcardRouteController {\n    @GetMapping(BASE) public String ok() { return \"ok\"; }\n}\n",
+        )
+        .pop()
+        .unwrap();
+
+        let broken = source::broken_source_summary(
+            "src/routing/Routes.java",
+            "package routing;\npublic class Routes {\n    public static final String BASE = \"/new\";",
+            "源码语法未完成：第 2 行 { 未闭合（src/routing/Routes.java），请完成源码编辑后重新扫描"
+                .into(),
+        );
+
+        let export = openapi::generate_with_diagnostics(
+            &[stale_external, fallback, ctrl_explicit, ctrl_wildcard],
+            &Scope::default(),
+            "API",
+            &crate::project::ProjectContext::default(),
+            &[broken],
+            &[],
+        );
+
+        assert!(
+            export.endpoints.is_empty(),
+            "broken static route holder should not export stale or fallback endpoints: {:?}",
+            export
+                .endpoints
+                .iter()
+                .map(|ep| &ep.path)
+                .collect::<Vec<_>>()
+        );
+        assert!(
+            export.warnings.iter().any(|w| {
+                w.contains("src/web/ExplicitRouteController.java")
+                    && w.contains("src/routing/Routes.java")
+            }),
+            "expected broken route warning for ExplicitRouteController: {:?}",
+            export.warnings
+        );
+        assert!(
+            export.warnings.iter().any(|w| {
+                w.contains("src/web/WildcardRouteController.java")
+                    && w.contains("src/routing/Routes.java")
+            }),
+            "expected broken route warning for WildcardRouteController: {:?}",
+            export.warnings
+        );
     }
 }

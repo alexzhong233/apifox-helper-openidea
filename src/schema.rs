@@ -190,8 +190,22 @@ impl<'a> ClassIndex<'a> {
         }
     }
 
-    pub(crate) fn get_qualified(&self, q: &str) -> Option<&'a Class> {
+    fn get_qualified(&self, q: &str) -> Option<&'a Class> {
         self.by_qualified.get(q).map(|&idx| &self.classes[idx])
+    }
+
+    pub(crate) fn resolve_qualified(&self, q: &str) -> ResolveOutcome<'a> {
+        if let Some(c) = self.get_qualified(q) {
+            return self.resolve_found_or_broken(c);
+        }
+        let broken = self.broken_for_qualified(q);
+        if !broken.is_empty() {
+            return ResolveOutcome::Broken {
+                warnings: broken,
+                qualified: Some(q.to_string()),
+            };
+        }
+        ResolveOutcome::Missing
     }
 
     pub(crate) fn contains_qualified(&self, q: &str) -> bool {
@@ -460,15 +474,6 @@ impl<'a> ClassIndex<'a> {
             self.resolve_found_or_broken(c)
         } else {
             ResolveOutcome::Missing
-        }
-    }
-
-    pub(crate) fn resolve_quiet(&self, name: &str, ctx: &Class) -> Option<&'a Class> {
-        match self.resolve(name, ctx, false) {
-            ResolveOutcome::Found(c) => Some(c),
-            ResolveOutcome::Ambiguous(_)
-            | ResolveOutcome::Broken { .. }
-            | ResolveOutcome::Missing => None,
         }
     }
 }

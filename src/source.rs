@@ -1974,7 +1974,10 @@ pub fn broken_source_summary(path: &str, source: &str, warning: String) -> Broke
                     header_bracket_depth = 0;
                 }
             }
-            ";" => {
+            ";" if pending_type.is_some()
+                && header_paren_depth == 0
+                && header_bracket_depth == 0 =>
+            {
                 pending_type = None;
                 header_paren_depth = 0;
                 header_bracket_depth = 0;

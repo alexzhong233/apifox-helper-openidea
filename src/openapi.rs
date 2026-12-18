@@ -825,6 +825,7 @@ fn find_constant_in_hierarchy<'a>(
     ctx: &'a Class,
     index: &ClassIndex<'a>,
     seen: &mut BTreeSet<String>,
+    broken: &mut Option<String>,
 ) -> Option<(&'a Class, &'a str)> {
     if !seen.insert(ctx.qualified()) {
         return None;
@@ -839,19 +840,39 @@ fn find_constant_in_hierarchy<'a>(
         } else {
             format!("{}.{parent_name}", ctx.package)
         };
-        if let Some(parent) = index.get_qualified(&candidate)
-            && let Some(found) = find_constant_in_hierarchy(name, parent, index, seen)
-        {
-            return Some(found);
+        match index.resolve_qualified(&candidate) {
+            ResolveOutcome::Found(parent) => {
+                if let Some(found) = find_constant_in_hierarchy(name, parent, index, seen, broken) {
+                    return Some(found);
+                }
+                if broken.is_some() {
+                    return None;
+                }
+            }
+            ResolveOutcome::Broken { warnings, .. } => {
+                *broken = warnings.into_iter().next();
+                return None;
+            }
+            ResolveOutcome::Ambiguous(_) | ResolveOutcome::Missing => {}
         }
         enclosing = parent_name;
     }
     for base in ctx.bases.iter().chain(ctx.interfaces.iter()) {
         let ty = Type::parse(base);
-        if let Some(parent) = index.resolve_quiet(&ty.name, ctx)
-            && let Some(found) = find_constant_in_hierarchy(name, parent, index, seen)
-        {
-            return Some(found);
+        match index.resolve(&ty.name, ctx, false) {
+            ResolveOutcome::Found(parent) => {
+                if let Some(found) = find_constant_in_hierarchy(name, parent, index, seen, broken) {
+                    return Some(found);
+                }
+                if broken.is_some() {
+                    return None;
+                }
+            }
+            ResolveOutcome::Broken { warnings, .. } => {
+                *broken = warnings.into_iter().next();
+                return None;
+            }
+            ResolveOutcome::Ambiguous(_) | ResolveOutcome::Missing => {}
         }
     }
     None
@@ -862,16 +883,33 @@ fn find_constant<'a>(
     ctx: &'a Class,
     index: &ClassIndex<'a>,
     ambiguity: &mut Option<String>,
+    broken: &mut Option<String>,
 ) -> Option<(&'a Class, String, &'a str)> {
     if let Some((holder, const_name)) = ident.rsplit_once('.') {
-        let holder_class = index.resolve_quiet(holder, ctx)?;
-        let (owner, val) =
-            find_constant_in_hierarchy(const_name, holder_class, index, &mut BTreeSet::new())?;
+        let holder_class = match index.resolve(holder, ctx, false) {
+            ResolveOutcome::Found(c) => c,
+            ResolveOutcome::Broken { warnings, .. } => {
+                *broken = warnings.into_iter().next();
+                return None;
+            }
+            ResolveOutcome::Ambiguous(_) | ResolveOutcome::Missing => return None,
+        };
+        let (owner, val) = find_constant_in_hierarchy(
+            const_name,
+            holder_class,
+            index,
+            &mut BTreeSet::new(),
+            broken,
+        )?;
         return Some((owner, const_name.to_string(), val));
     }
-    if let Some((owner, val)) = find_constant_in_hierarchy(ident, ctx, index, &mut BTreeSet::new())
+    if let Some((owner, val)) =
+        find_constant_in_hierarchy(ident, ctx, index, &mut BTreeSet::new(), broken)
     {
         return Some((owner, ident.to_string(), val));
+    }
+    if broken.is_some() {
+        return None;
     }
     for suffix in [format!(".{ident}"), ".*".to_owned()] {
         let mut candidates = BTreeMap::new();
@@ -883,11 +921,25 @@ fn find_constant<'a>(
             .filter_map(|imp| imp.strip_suffix(&suffix))
         {
             explicit |= suffix != ".*";
-            if let Some(holder) = index.get_qualified(holder_name)
-                && let Some((owner, value)) =
-                    find_constant_in_hierarchy(ident, holder, index, &mut BTreeSet::new())
-            {
-                candidates.insert(owner.qualified(), (owner, ident.to_string(), value));
+            match index.resolve_qualified(holder_name) {
+                ResolveOutcome::Found(holder) => {
+                    if let Some((owner, value)) = find_constant_in_hierarchy(
+                        ident,
+                        holder,
+                        index,
+                        &mut BTreeSet::new(),
+                        broken,
+                    ) {
+                        candidates.insert(owner.qualified(), (owner, ident.to_string(), value));
+                    } else if broken.is_some() {
+                        return None;
+                    }
+                }
+                ResolveOutcome::Broken { warnings, .. } => {
+                    *broken = warnings.into_iter().next();
+                    return None;
+                }
+                ResolveOutcome::Ambiguous(_) | ResolveOutcome::Missing => {}
             }
         }
         if candidates.len() > 1 {
@@ -939,6 +991,7 @@ fn resolve_route_expr(
     visited: &mut BTreeSet<(String, String)>,
     depth: usize,
     ambiguity: &mut Option<String>,
+    broken: &mut Option<String>,
 ) -> Option<String> {
     if depth > 16 || expr.is_empty() {
         return None;
@@ -960,12 +1013,13 @@ fn resolve_route_expr(
             && !part.starts_with('.')
             && !part.ends_with('.')
         {
-            let (owner, name, raw_val) = find_constant(part, ctx, index, ambiguity)?;
+            let (owner, name, raw_val) = find_constant(part, ctx, index, ambiguity, broken)?;
             let key = (owner.qualified(), name);
             if !visited.insert(key.clone()) {
                 return None;
             }
-            let resolved = resolve_route_expr(raw_val, owner, index, visited, depth + 1, ambiguity);
+            let resolved =
+                resolve_route_expr(raw_val, owner, index, visited, depth + 1, ambiguity, broken);
             visited.remove(&key);
             out.push_str(&resolved?);
         } else {
@@ -986,13 +1040,25 @@ fn resolve_route_candidate(
     };
     for ctx in contexts {
         let mut ambiguity = None;
-        if let Some(resolved) =
-            resolve_route_expr(expr, ctx, index, &mut BTreeSet::new(), 0, &mut ambiguity)
-        {
+        let mut broken = None;
+        if let Some(resolved) = resolve_route_expr(
+            expr,
+            ctx,
+            index,
+            &mut BTreeSet::new(),
+            0,
+            &mut ambiguity,
+            &mut broken,
+        ) {
             return Ok(resolved);
         }
         if let Some(reason) = ambiguity {
             return Err(format!("{reason}（{controller_path}）"));
+        }
+        if let Some(reason) = broken {
+            return Err(format!(
+                "路由常量 {expr} 依赖未完成源码（{controller_path}）：{reason}"
+            ));
         }
     }
     Err(format!("路由包含未解析的常量 {expr}（{controller_path}）"))
