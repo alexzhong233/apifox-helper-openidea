@@ -460,7 +460,10 @@ fn load_project_sources(
         }
         let rel = relative(root, path);
         match source::parse_checked(&rel, &text) {
-            Ok(parsed) => classes.extend(parsed),
+            Ok(parsed) => {
+                classes.extend(parsed);
+                settings.java(&text);
+            }
             Err(issues) => {
                 if strict_syntax {
                     let msg = format!(
@@ -468,12 +471,12 @@ fn load_project_sources(
                         issues.join("；"),
                         rel
                     );
+                    settings.broken_java(&text, msg.clone());
                     broken_sources.push(source::broken_source_summary(&rel, &text, msg.clone()));
                     syntax_warnings.push(msg);
                 }
             }
         }
-        settings.java(&text);
         if let Some(task) = task
             && (i == 0 || (i + 1) % 16 == 0 || i + 1 == total)
         {
@@ -4817,6 +4820,90 @@ mod tests {
         assert!(selected.warnings.is_empty(), "{:?}", selected.warnings);
         prepare_upload_confirmation(&h.invocation(), &selected).expect(
             "module-b Controller selection scan should not be blocked by module-a Controller",
+        );
+    }
+
+    #[test]
+    fn broken_hutool_tree_config_does_not_corrupt_tree_keys_and_blocks_tree_endpoints_only() {
+        let h = openidea_plugin::mock::MockHost::install().with_capabilities(&[
+            "project.read",
+            "editor.read",
+            "storage",
+        ]);
+        h.add_file(
+            "src/config/TreeConfig.java",
+            "package config;\nimport cn.hutool.core.lang.tree.TreeNodeConfig;\npublic class TreeConfig {\n    static { TreeNodeConfig.DEFAULT_CONFIG.setIdKey(\"id\"); }\n}\n",
+        );
+        h.add_file(
+            "src/config/WipTreeConfig.java",
+            "package config;\nimport cn.hutool.core.lang.tree.TreeNodeConfig;\npublic class WipTreeConfig {\n    static { TreeNodeConfig.DEFAULT_CONFIG.setIdKey(\"draftId\"); }\n",
+        );
+        h.add_file(
+            "src/api/TreeController.java",
+            "package api;\nimport cn.hutool.core.lang.tree.Tree;\n@RestController\n@RequestMapping(\"/api\")\npublic class TreeController {\n    @GetMapping(\"/ping\") public String ping() { return \"ok\"; }\n    @GetMapping(\"/tree\") public Tree<Long> tree() { return null; }\n}\n",
+        );
+        host::storage::set(
+            "config:/project",
+            &serde_json::to_string(&Config {
+                project_id: "123".into(),
+                ..Default::default()
+            })
+            .unwrap(),
+        )
+        .unwrap();
+
+        let export = scan(&h.invocation(), "project").unwrap();
+        let ping_id = export
+            .endpoints
+            .iter()
+            .find(|ep| ep.path == "/api/ping")
+            .unwrap()
+            .operation["operationId"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        let tree_id = export
+            .endpoints
+            .iter()
+            .find(|ep| ep.path == "/api/tree")
+            .unwrap()
+            .operation["operationId"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+
+        let ping_filtered = filter_export(export.clone(), &[ping_id]).unwrap();
+        assert!(
+            ping_filtered.warnings.is_empty(),
+            "{:?}",
+            ping_filtered.warnings
+        );
+        prepare_upload_confirmation(&h.invocation(), &ping_filtered)
+            .expect("/api/ping should not be blocked by WipTreeConfig.java");
+
+        let tree_filtered = filter_export(export, &[tree_id]).unwrap();
+        assert!(
+            tree_filtered
+                .warnings
+                .iter()
+                .any(|w| w.contains("src/config/WipTreeConfig.java")),
+            "Tree endpoint filter_export should retain WipTreeConfig.java warning: {:?}",
+            tree_filtered.warnings
+        );
+        assert!(prepare_upload_confirmation(&h.invocation(), &tree_filtered).is_err());
+
+        let tree_ref =
+            tree_filtered.endpoints[0].operation["responses"]["200"]["content"]["application/json"]
+                ["schema"]["$ref"]
+                .as_str()
+                .unwrap()
+                .strip_prefix("#/components/schemas/")
+                .unwrap();
+        assert!(
+            tree_filtered.document["components"]["schemas"][tree_ref]["properties"]["id"]
+                .is_object(),
+            "WipTreeConfig should not corrupt clean Tree id key: {:?}",
+            tree_filtered.document["components"]["schemas"][tree_ref]
         );
     }
 }

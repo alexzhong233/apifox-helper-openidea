@@ -8,6 +8,7 @@ pub struct ProjectContext {
     pub properties: BTreeMap<String, String>,
     pub conflicts: BTreeSet<String>,
     pub tree_keys: BTreeMap<String, String>,
+    pub broken_tree_warnings: Vec<String>,
 }
 impl Default for ProjectContext {
     fn default() -> Self {
@@ -18,6 +19,7 @@ impl Default for ProjectContext {
                 .into_iter()
                 .map(|s| (s.into(), s.into()))
                 .collect(),
+            broken_tree_warnings: Vec::new(),
         }
     }
 }
@@ -25,6 +27,7 @@ impl Default for ProjectContext {
 pub struct ProjectSettings {
     properties: BTreeMap<String, BTreeSet<String>>,
     tree_keys: BTreeMap<String, BTreeSet<String>>,
+    broken_tree_warnings: BTreeSet<String>,
 }
 impl ProjectSettings {
     pub fn config(&mut self, path: &str, text: &str) -> Result<(), String> {
@@ -137,6 +140,11 @@ impl ProjectSettings {
             }
         }
     }
+    pub fn broken_java(&mut self, text: &str, warning: String) {
+        if text.contains("cn.hutool.core.lang.tree") && text.contains("DEFAULT_CONFIG") {
+            self.broken_tree_warnings.insert(warning);
+        }
+    }
     pub fn finish(self) -> ProjectContext {
         let mut context = ProjectContext::default();
         for (key, values) in self.properties {
@@ -157,6 +165,7 @@ impl ProjectSettings {
                 context.tree_keys.remove(&key);
             }
         }
+        context.broken_tree_warnings = self.broken_tree_warnings.into_iter().collect();
         context
     }
 }

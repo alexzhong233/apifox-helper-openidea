@@ -1350,6 +1350,9 @@ impl<'a> Schemas<'a> {
         if !self.components.contains_key(&key) && !self.active.contains(&key) {
             self.active.insert(key.clone());
             self.active_stack.push(key.clone());
+            for w in self.project.broken_tree_warnings.clone() {
+                self.warn(w);
+            }
             self.warn_model_rules(class);
             let bindings: BTreeMap<_, _> = class
                 .generics
@@ -1666,6 +1669,9 @@ impl<'a> Schemas<'a> {
         if !self.components.contains_key(&key) && !self.active.contains(&key) {
             self.active.insert(key.clone());
             self.active_stack.push(key.clone());
+            for w in self.project.broken_tree_warnings.clone() {
+                self.warn(w);
+            }
             let id = resolved
                 .args
                 .first()
