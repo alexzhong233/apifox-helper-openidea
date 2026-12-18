@@ -4625,4 +4625,198 @@ mod tests {
             "string"
         );
     }
+
+    #[test]
+    fn multi_module_same_qualified_dto_gets_distinct_schema_cache_and_diagnostics() {
+        let h = openidea_plugin::mock::MockHost::install().with_capabilities(&[
+            "project.read",
+            "editor.read",
+            "storage",
+        ]);
+        h.add_file(
+            "module-a/src/main/java/dto/UserDto.java",
+            "package dto;\npublic class UserDto { public String fromA; }\n",
+        );
+        h.add_file(
+            "module-b/src/main/java/dto/BaseDto.java",
+            "package dto;\npublic class BaseDto {\n",
+        );
+        h.add_file(
+            "module-b/src/main/java/dto/UserDto.java",
+            "package dto;\npublic class UserDto extends BaseDto { public String fromB; }\n",
+        );
+        h.add_file(
+            "module-a/src/main/java/api/AController.java",
+            "package api;\nimport dto.UserDto;\n@RestController\n@RequestMapping(\"/a\")\npublic class AController {\n    @GetMapping(\"/user\") public UserDto getUser() { return null; }\n}\n",
+        );
+        h.add_file(
+            "module-b/src/main/java/api/BController.java",
+            "package api;\nimport dto.UserDto;\n@RestController\n@RequestMapping(\"/b\")\npublic class BController {\n    @GetMapping(\"/user\") public UserDto getUser() { return null; }\n}\n",
+        );
+        host::storage::set(
+            "config:/project",
+            &serde_json::to_string(&Config {
+                project_id: "123".into(),
+                ..Default::default()
+            })
+            .unwrap(),
+        )
+        .unwrap();
+
+        let export = scan(&h.invocation(), "project").unwrap();
+        let id_for = |file: &str| {
+            export
+                .endpoints
+                .iter()
+                .find(|ep| ep.file == file)
+                .unwrap()
+                .operation["operationId"]
+                .as_str()
+                .unwrap()
+                .to_owned()
+        };
+
+        let a_id = id_for("module-a/src/main/java/api/AController.java");
+        let a_filtered = filter_export(export.clone(), &[a_id]).unwrap();
+        assert!(a_filtered.warnings.is_empty(), "{:?}", a_filtered.warnings);
+        prepare_upload_confirmation(&h.invocation(), &a_filtered)
+            .expect("AController filter_export should pass");
+        let a_ref = a_filtered.endpoints[0].operation["responses"]["200"]["content"]
+            ["application/json"]["schema"]["$ref"]
+            .as_str()
+            .unwrap()
+            .strip_prefix("#/components/schemas/")
+            .unwrap();
+        assert_eq!(
+            a_filtered.document["components"]["schemas"][a_ref]["properties"]["fromA"]["type"],
+            "string"
+        );
+
+        let b_id = id_for("module-b/src/main/java/api/BController.java");
+        let b_filtered = filter_export(export, &[b_id]).unwrap();
+        assert!(
+            b_filtered
+                .warnings
+                .iter()
+                .any(|w| w.contains("module-b/src/main/java/dto/BaseDto.java")),
+            "BController filter_export should retain module-b broken BaseDto: {:?}",
+            b_filtered.warnings
+        );
+        assert!(prepare_upload_confirmation(&h.invocation(), &b_filtered).is_err());
+
+        h.select_paths(&["module-b/src/main/java/api/BController.java"]);
+        let b_selected = scan(&h.invocation(), "selection").unwrap();
+        assert!(
+            b_selected
+                .warnings
+                .iter()
+                .any(|w| w.contains("module-b/src/main/java/dto/BaseDto.java")),
+            "BController selection scan should retain module-b broken BaseDto: {:?}",
+            b_selected.warnings
+        );
+        assert!(prepare_upload_confirmation(&h.invocation(), &b_selected).is_err());
+    }
+
+    #[test]
+    fn inherited_method_preserves_per_occurrence_type_variable_vs_concrete_dto() {
+        let h = openidea_plugin::mock::MockHost::install().with_capabilities(&[
+            "project.read",
+            "editor.read",
+            "storage",
+        ]);
+        h.add_file(
+            "src/common/UserDto.java",
+            "package common;\npublic class UserDto { public String name; }\n",
+        );
+        h.add_file(
+            "src/common/Base.java",
+            "package common;\nimport org.springframework.data.util.Pair;\npublic class Base<T> {\n    @GetMapping(\"/pair\") public Pair<T, UserDto> getPair() { return null; }\n}\n",
+        );
+        h.add_file(
+            "src/api/Controller.java",
+            "package api;\nimport common.Base;\n@RestController\n@RequestMapping(\"/api\")\npublic class Controller<UserDto> extends Base<UserDto> {}\n",
+        );
+        host::storage::set(
+            "config:/project",
+            &serde_json::to_string(&Config {
+                project_id: "123".into(),
+                ..Default::default()
+            })
+            .unwrap(),
+        )
+        .unwrap();
+
+        let export = scan(&h.invocation(), "project").unwrap();
+        assert_eq!(export.endpoints.len(), 1);
+        let pair_schema = &export.endpoints[0].operation["responses"]["200"]["content"]["application/json"]
+            ["schema"];
+        assert_eq!(
+            pair_schema["properties"]["first"]["x-apifox-unresolved"],
+            "UserDto"
+        );
+        let second_ref = pair_schema["properties"]["second"]["$ref"]
+            .as_str()
+            .or_else(|| pair_schema["properties"]["second"]["allOf"][0]["$ref"].as_str())
+            .expect("Pair.second should reference concrete common.UserDto");
+        let dto_key = second_ref
+            .strip_prefix("#/components/schemas/")
+            .expect("schema ref");
+        assert_eq!(
+            export.document["components"]["schemas"][dto_key]["properties"]["name"]["type"],
+            "string"
+        );
+    }
+
+    #[test]
+    fn cross_module_broken_enclosing_controller_does_not_block_sibling_module() {
+        let h = openidea_plugin::mock::MockHost::install().with_capabilities(&[
+            "project.read",
+            "editor.read",
+            "storage",
+        ]);
+        h.add_file(
+            "module-a/src/main/java/api/Controller.java",
+            "package api;\npublic class Controller {\n",
+        );
+        h.add_file(
+            "module-b/src/main/java/common/Base.java",
+            "package common;\npublic class Base<T> {\n    @GetMapping(\"/base\") public T base() { return null; }\n}\n",
+        );
+        h.add_file(
+            "module-b/src/main/java/api/Controller.java",
+            "package api;\nimport common.Base;\n@RestController\n@RequestMapping(\"/b\")\npublic class Controller extends Base<String> {\n    @GetMapping(\"/ping\") public String ping() { return \"ok\"; }\n}\n",
+        );
+        host::storage::set(
+            "config:/project",
+            &serde_json::to_string(&Config {
+                project_id: "123".into(),
+                ..Default::default()
+            })
+            .unwrap(),
+        )
+        .unwrap();
+
+        let export = scan(&h.invocation(), "project").unwrap();
+        let ids: Vec<String> = export
+            .endpoints
+            .iter()
+            .filter(|ep| ep.file == "module-b/src/main/java/api/Controller.java")
+            .map(|ep| ep.operation["operationId"].as_str().unwrap().to_owned())
+            .collect();
+        assert_eq!(ids.len(), 2);
+
+        let filtered = filter_export(export, &ids).unwrap();
+        assert!(filtered.warnings.is_empty(), "{:?}", filtered.warnings);
+        prepare_upload_confirmation(&h.invocation(), &filtered).expect(
+            "module-b Controller filter_export should not be blocked by module-a Controller",
+        );
+
+        h.select_paths(&["module-b/src/main/java/api/Controller.java"]);
+        let selected = scan(&h.invocation(), "selection").unwrap();
+        assert_eq!(selected.endpoints.len(), 2);
+        assert!(selected.warnings.is_empty(), "{:?}", selected.warnings);
+        prepare_upload_confirmation(&h.invocation(), &selected).expect(
+            "module-b Controller selection scan should not be blocked by module-a Controller",
+        );
+    }
 }

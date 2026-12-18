@@ -461,6 +461,9 @@ impl RouteConditions {
     }
 }
 fn is_multipart_type(ty: &Type, ctx: &Class, schemas: &mut Schemas) -> bool {
+    if ty.is_type_var {
+        return false;
+    }
     let simple = ty.simple();
     if simple == "MultipartFile" {
         return true;
@@ -488,14 +491,13 @@ fn join_path(a: &str, b: &str) -> String {
 fn operation(
     class: &Class,
     declaration: &Class,
-    m: &Method,
-    unbound_type_params: &BTreeSet<String>,
+    em: &EffectiveMethod,
     schemas: &mut Schemas,
     path: &str,
     verb: &str,
 ) -> Value {
+    let m = &em.method;
     schemas.begin_operation();
-    schemas.set_op_type_params(unbound_type_params);
     let title = crate::documentation::operation_title(m);
     let folder = crate::documentation::controller_title(class);
     let tags = crate::documentation::operation_tags(class, m);
@@ -508,7 +510,7 @@ fn operation(
     let mut form = serde_json::Map::new();
     let mut form_required = Vec::new();
     let mut multipart = false;
-    for p in &m.params {
+    for (idx, p) in m.params.iter().enumerate() {
         if let Some(a) = annotation(&p.annotations, "PathVariable")
             && a.value("required").as_deref() == Some("false")
         {
@@ -520,7 +522,11 @@ fn operation(
                 continue;
             }
         }
-        let ty = Type::parse(&p.ty);
+        let ty = em
+            .param_types
+            .get(idx)
+            .cloned()
+            .unwrap_or_else(|| Type::parse(&p.ty));
         if has(&p.annotations, "RequestAttribute")
             || has(&p.annotations, "Context")
             || annotation(&p.annotations, "Parameter")
@@ -724,7 +730,7 @@ fn operation(
     op["parameters"] = json!(params);
     let mut response =
         json!({"description":source::tag(&m.doc,"return").unwrap_or_else(||"成功".into())});
-    let ty = Type::parse(&m.ty);
+    let ty = &em.return_type;
     let is_void = matches!(ty.simple(), "void" | "Void" | "Unit")
         || (matches!(ty.simple(), "ResponseEntity" | "Mono")
             && ty
@@ -732,7 +738,7 @@ fn operation(
                 .first()
                 .is_some_and(|t| matches!(t.simple(), "Void" | "Unit")));
     if !is_void {
-        let schema = schemas.schema(&ty, declaration);
+        let schema = schemas.schema(ty, declaration);
         let mut content = serde_json::Map::new();
         for media in media(&m.annotations, class, "produces", "application/json") {
             content.insert(media, json!({"schema":schema}));
@@ -1070,28 +1076,33 @@ struct EffectiveMethod<'a> {
     method: Method,
     is_inherited: bool,
     owner: &'a Class,
-    unbound_type_params: BTreeSet<String>,
+    return_type: Type,
+    param_types: Vec<Type>,
 }
 
-fn collect_type_vars(ty: &Type, out: &mut BTreeSet<String>) {
-    if ty.is_type_var {
-        out.insert(ty.name.clone());
-    }
-    for arg in &ty.args {
-        collect_type_vars(arg, out);
-    }
-}
-
-fn collect_substituted_type_params(
+fn substitute_with_type_vars(
     ty: &Type,
     bindings: &BTreeMap<String, Type>,
-    out: &mut BTreeSet<String>,
-) {
+    in_scope_params: &BTreeSet<String>,
+) -> Type {
     if let Some(subst) = crate::schema::lookup_binding(bindings, &ty.name) {
-        collect_type_vars(subst, out);
+        let mut t = subst.clone();
+        t.array += ty.array;
+        t.nullable |= ty.nullable;
+        return t;
     }
-    for arg in &ty.args {
-        collect_substituted_type_params(arg, bindings, out);
+    Type {
+        is_type_var: ty.is_type_var
+            || (!ty.name.contains('.')
+                && in_scope_params
+                    .iter()
+                    .any(|g| crate::schema::same_type_param(g, &ty.name))),
+        args: ty
+            .args
+            .iter()
+            .map(|a| substitute_with_type_vars(a, bindings, in_scope_params))
+            .collect(),
+        ..ty.clone()
     }
 }
 
@@ -1127,21 +1138,32 @@ fn bound_type_with_broken(
             ..ty.clone()
         };
     }
-    let name = match index.resolve(&ty.name, ctx, true) {
-        ResolveOutcome::Found(c) => c.qualified(),
+    let (name, module_path) = match index.resolve(&ty.name, ctx, true) {
+        ResolveOutcome::Found(c) => (
+            c.qualified(),
+            if c.is_external {
+                String::new()
+            } else {
+                crate::schema::source_module_path(&c.path).to_string()
+            },
+        ),
         ResolveOutcome::Broken {
             warnings,
             qualified,
         } => {
             broken_warnings.extend(warnings);
-            qualified.unwrap_or_else(|| Schemas::external_name(&ty.name, ctx))
+            (
+                qualified.unwrap_or_else(|| Schemas::external_name(&ty.name, ctx)),
+                String::new(),
+            )
         }
         ResolveOutcome::Ambiguous(_) | ResolveOutcome::Missing => {
-            Schemas::external_name(&ty.name, ctx)
+            (Schemas::external_name(&ty.name, ctx), String::new())
         }
     };
     Type {
         name,
+        module_path,
         args: ty
             .args
             .iter()
@@ -1300,11 +1322,28 @@ fn effective_controller_with_broken<'a>(
         let mut method_type_params = own_type_params.clone();
         method_type_params.extend(m.generics.iter().cloned());
         if ancestors.is_empty() {
+            let return_type = substitute_with_type_vars(
+                &Type::parse(&m.ty),
+                &BTreeMap::new(),
+                &method_type_params,
+            );
+            let param_types = m
+                .params
+                .iter()
+                .map(|p| {
+                    substitute_with_type_vars(
+                        &Type::parse(&p.ty),
+                        &BTreeMap::new(),
+                        &method_type_params,
+                    )
+                })
+                .collect();
             methods.push(EffectiveMethod {
                 method: m.clone(),
                 is_inherited: false,
                 owner: c,
-                unbound_type_params: method_type_params,
+                return_type,
+                param_types,
             });
             continue;
         }
@@ -1328,11 +1367,28 @@ fn effective_controller_with_broken<'a>(
             }
         }
         signatures.insert(key);
+        let return_type = substitute_with_type_vars(
+            &Type::parse(&merged.ty),
+            &BTreeMap::new(),
+            &method_type_params,
+        );
+        let param_types = merged
+            .params
+            .iter()
+            .map(|p| {
+                substitute_with_type_vars(
+                    &Type::parse(&p.ty),
+                    &BTreeMap::new(),
+                    &method_type_params,
+                )
+            })
+            .collect();
         methods.push(EffectiveMethod {
             method: merged,
             is_inherited: false,
             owner,
-            unbound_type_params: method_type_params,
+            return_type,
+            param_types,
         });
     }
     for (parent, bindings) in &ancestors {
@@ -1343,34 +1399,28 @@ fn effective_controller_with_broken<'a>(
             {
                 continue;
             }
-            let mut unbound_type_params: BTreeSet<String> = pm.generics.iter().cloned().collect();
-            for g in index.collect_type_params(parent) {
-                if crate::schema::lookup_binding(bindings, &g).is_none() {
-                    unbound_type_params.insert(g);
-                }
-            }
-            collect_substituted_type_params(
-                &Type::parse(&pm.ty),
-                bindings,
-                &mut unbound_type_params,
-            );
-            for p in &pm.params {
-                collect_substituted_type_params(
-                    &Type::parse(&p.ty),
-                    bindings,
-                    &mut unbound_type_params,
-                );
-            }
+            let mut parent_type_params = index.collect_type_params(parent);
+            parent_type_params.extend(pm.generics.iter().cloned());
+            let return_type =
+                substitute_with_type_vars(&Type::parse(&pm.ty), bindings, &parent_type_params);
+            let param_types: Vec<Type> = pm
+                .params
+                .iter()
+                .map(|p| {
+                    substitute_with_type_vars(&Type::parse(&p.ty), bindings, &parent_type_params)
+                })
+                .collect();
             let mut inherited = pm.clone();
-            inherited.ty = Type::parse(&pm.ty).substitute(bindings).signature();
-            for p in &mut inherited.params {
-                p.ty = Type::parse(&p.ty).substitute(bindings).signature();
+            inherited.ty = return_type.signature();
+            for (p, p_ty) in inherited.params.iter_mut().zip(&param_types) {
+                p.ty = p_ty.signature();
             }
             methods.push(EffectiveMethod {
                 method: inherited,
                 is_inherited: true,
                 owner: parent,
-                unbound_type_params,
+                return_type,
+                param_types,
             });
         }
     }
@@ -1755,8 +1805,7 @@ pub fn generate_with_diagnostics(
                         let mut op = operation(
                             &effective_class,
                             declaration,
-                            m,
-                            &em.unbound_type_params,
+                            em,
                             &mut schemas,
                             &cleaned,
                             verb,
