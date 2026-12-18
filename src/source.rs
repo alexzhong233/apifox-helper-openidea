@@ -120,6 +120,14 @@ pub struct Class {
     pub is_interface: bool,
     pub is_external: bool,
 }
+#[derive(Clone, Debug, Default)]
+pub struct BrokenSource {
+    pub path: String,
+    pub warning: String,
+    pub package: String,
+    pub simple_names: BTreeSet<String>,
+    pub qualified_names: BTreeSet<String>,
+}
 impl Class {
     pub fn qualified(&self) -> String {
         if self.package.is_empty() {
@@ -1849,4 +1857,110 @@ fn syntax_issues(ts: &[Token]) -> Vec<String> {
         .into_iter()
         .map(|t| format!("第 {} 行 {} 未闭合", t.line + 1, t.text))
         .collect()
+}
+
+pub fn broken_source_summary(path: &str, source: &str, warning: String) -> BrokenSource {
+    let ts = lex_with_mode(source, path.ends_with(".kt"));
+    let mut package = String::new();
+    let mut i = 0;
+    while i < ts.len() {
+        if t(&ts, i) == "package" && (i == 0 || t(&ts, i - 1) != ".") {
+            i += 1;
+            let start = i;
+            while i < ts.len() && t(&ts, i) != ";" && (i == start || ts[i].line == ts[start].line) {
+                i += 1;
+            }
+            package = joined(&ts[start..i]);
+            break;
+        }
+        i += 1;
+    }
+
+    let mut simple_names = BTreeSet::new();
+    let mut qualified_names = BTreeSet::new();
+    if let Some(stem) = path
+        .rsplit('/')
+        .next()
+        .and_then(|file| {
+            file.strip_suffix(".java")
+                .or_else(|| file.strip_suffix(".kt"))
+        })
+        .filter(|stem| !stem.is_empty())
+    {
+        simple_names.insert(stem.to_string());
+        if package.is_empty() {
+            qualified_names.insert(stem.to_string());
+        } else {
+            qualified_names.insert(format!("{package}.{stem}"));
+        }
+    }
+
+    let mut depth = 0usize;
+    let mut enclosing: Vec<(String, usize)> = Vec::new();
+    let mut pending_type: Option<String> = None;
+    let mut idx = 0;
+    while idx < ts.len() {
+        let tok = t(&ts, idx);
+        match tok {
+            "class" | "interface" | "enum" | "record" | "object"
+                if idx == 0 || t(&ts, idx - 1) != "." =>
+            {
+                let next = t(&ts, idx + 1);
+                if next
+                    .chars()
+                    .next()
+                    .is_some_and(|ch| ch.is_ascii_alphabetic() || ch == '_' || ch == '$')
+                    && !matches!(
+                        next,
+                        "class" | "interface" | "enum" | "record" | "object" | "companion"
+                    )
+                {
+                    simple_names.insert(next.to_string());
+                    let mut nested = enclosing
+                        .iter()
+                        .map(|(n, _)| n.as_str())
+                        .collect::<Vec<_>>();
+                    nested.push(next);
+                    let nested = nested.join(".");
+                    if nested != next {
+                        simple_names.insert(nested.clone());
+                    }
+                    if package.is_empty() {
+                        qualified_names.insert(nested);
+                        qualified_names.insert(next.to_string());
+                    } else {
+                        qualified_names.insert(format!("{package}.{nested}"));
+                        qualified_names.insert(format!("{package}.{next}"));
+                    }
+                    pending_type = Some(next.to_string());
+                }
+            }
+            "{" => {
+                depth += 1;
+                if let Some(name) = pending_type.take() {
+                    enclosing.push((name, depth));
+                }
+            }
+            "}" => {
+                while enclosing.last().is_some_and(|(_, d)| *d >= depth) {
+                    enclosing.pop();
+                }
+                depth = depth.saturating_sub(1);
+                pending_type = None;
+            }
+            ";" => {
+                pending_type = None;
+            }
+            _ => (),
+        }
+        idx += 1;
+    }
+
+    BrokenSource {
+        path: path.to_string(),
+        warning,
+        package,
+        simple_names,
+        qualified_names,
+    }
 }

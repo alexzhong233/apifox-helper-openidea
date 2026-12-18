@@ -77,6 +77,25 @@ impl Scope {
         }
         self.paths.is_empty() || self.paths.iter().any(|p| path_matches(&c.path, p))
     }
+    pub(crate) fn matches_path(&self, path: &str) -> bool {
+        if let Some((target, _)) = &self.method_line {
+            return path == target;
+        }
+        self.paths.is_empty() || self.paths.iter().any(|p| path_matches(path, p))
+    }
+    pub(crate) fn matches_rule_dir(&self, dir: &str) -> bool {
+        if dir.is_empty() {
+            return true;
+        }
+        if let Some((target, _)) = &self.method_line {
+            return path_matches(target, dir);
+        }
+        self.paths.is_empty()
+            || self
+                .paths
+                .iter()
+                .any(|p| path_matches(p, dir) || path_matches(dir, p))
+    }
 }
 
 fn mappings(anns: &[source::Annotation]) -> Option<(Vec<String>, Vec<String>)> {
@@ -1023,11 +1042,15 @@ fn method_key(
     )
 }
 
-fn collect_ancestors<'a>(
+type AncestorBindings<'a> = Vec<(&'a Class, BTreeMap<String, Type>)>;
+
+fn collect_ancestors_with_broken<'a>(
     c: &'a Class,
     index: &ClassIndex<'a>,
-) -> Vec<(&'a Class, BTreeMap<String, Type>)> {
+    broken_sources: &[source::BrokenSource],
+) -> (AncestorBindings<'a>, Vec<String>) {
     let mut ancestors = Vec::new();
+    let mut broken_warnings = BTreeSet::new();
     let mut seen = BTreeSet::new();
     seen.insert(c.qualified());
     let mut queue = std::collections::VecDeque::new();
@@ -1035,17 +1058,29 @@ fn collect_ancestors<'a>(
     while let Some((curr, bindings)) = queue.pop_front() {
         for base in curr.bases.iter().chain(curr.interfaces.iter()) {
             let ty = bound_type(&Type::parse(base), curr, index, &bindings);
-            if let Some(parent) = index.resolve_quiet(&ty.name, curr)
-                && seen.insert(parent.qualified())
-            {
-                let next_bindings: BTreeMap<String, Type> =
-                    parent.generics.iter().cloned().zip(ty.args).collect();
-                ancestors.push((parent, next_bindings.clone()));
-                queue.push_back((parent, next_bindings));
+            if let Some(parent) = index.resolve_quiet(&ty.name, curr) {
+                if parent.is_external {
+                    broken_warnings.extend(crate::schema::matching_broken_qualified_warnings(
+                        broken_sources,
+                        &parent.qualified(),
+                    ));
+                }
+                if seen.insert(parent.qualified()) {
+                    let next_bindings: BTreeMap<String, Type> =
+                        parent.generics.iter().cloned().zip(ty.args).collect();
+                    ancestors.push((parent, next_bindings.clone()));
+                    queue.push_back((parent, next_bindings));
+                }
+            } else {
+                broken_warnings.extend(crate::schema::matching_broken_warnings(
+                    broken_sources,
+                    &ty.name,
+                    curr,
+                ));
             }
         }
     }
-    ancestors
+    (ancestors, broken_warnings.into_iter().collect())
 }
 
 fn merge_param(param: &mut source::Field, parent_param: &source::Field) {
@@ -1070,7 +1105,30 @@ fn effective_controller<'a>(
     c: &'a Class,
     index: &ClassIndex<'a>,
 ) -> (Class, Vec<String>, Vec<&'a Class>, Vec<EffectiveMethod<'a>>) {
-    let ancestors = collect_ancestors(c, index);
+    let (effective_class, base_paths, base_contexts, methods, _, _) =
+        effective_controller_with_broken(c, index, &[]);
+    (effective_class, base_paths, base_contexts, methods)
+}
+
+#[allow(clippy::type_complexity)]
+fn effective_controller_with_broken<'a>(
+    c: &'a Class,
+    index: &ClassIndex<'a>,
+    broken_sources: &[source::BrokenSource],
+) -> (
+    Class,
+    Vec<String>,
+    Vec<&'a Class>,
+    Vec<EffectiveMethod<'a>>,
+    Vec<String>,
+    Vec<String>,
+) {
+    let (ancestors, broken_warnings) = collect_ancestors_with_broken(c, index, broken_sources);
+    let ancestor_paths: Vec<String> = ancestors
+        .iter()
+        .filter(|(parent, _)| !parent.is_external && !parent.path.is_empty())
+        .map(|(parent, _)| parent.path.clone())
+        .collect();
     let mut effective_class = c.clone();
     let has_own_tag = has(&c.annotations, "Tag") || has(&c.annotations, "Api");
     for (parent, _) in &ancestors {
@@ -1152,7 +1210,14 @@ fn effective_controller<'a>(
             });
         }
     }
-    (effective_class, base_paths, base_contexts, methods)
+    (
+        effective_class,
+        base_paths,
+        base_contexts,
+        methods,
+        ancestor_paths,
+        broken_warnings,
+    )
 }
 
 fn collect_direct_refs<'v>(root: &'v Value, out: &mut Vec<&'v str>) {
@@ -1428,7 +1493,18 @@ pub fn generate_with_project(
     title: &str,
     project: &crate::project::ProjectContext,
 ) -> Export {
-    let mut schemas = Schemas::with_project(classes, project);
+    generate_with_diagnostics(classes, scope, title, project, &[], &[])
+}
+
+pub fn generate_with_diagnostics(
+    classes: &[Class],
+    scope: &Scope,
+    title: &str,
+    project: &crate::project::ProjectContext,
+    broken_sources: &[source::BrokenSource],
+    rule_warnings: &[crate::rules::RuleWarning],
+) -> Export {
+    let mut schemas = Schemas::with_diagnostics(classes, project, broken_sources, rule_warnings);
     let mut endpoints: Vec<Endpoint> = Vec::new();
     let mut endpoint_meta: Vec<(BTreeSet<String>, BTreeSet<String>, BTreeSet<String>)> = Vec::new();
     let mut operation_ids = BTreeSet::new();
@@ -1446,8 +1522,26 @@ pub fn generate_with_project(
         {
             continue;
         }
-        let (effective_class, base_paths, base_contexts, effective_methods) =
-            effective_controller(c, &schemas.index);
+        let (
+            effective_class,
+            base_paths,
+            base_contexts,
+            effective_methods,
+            ancestor_paths,
+            controller_broken_warnings,
+        ) = effective_controller_with_broken(c, &schemas.index, broken_sources);
+        let controller_rule_warnings: Vec<String> = rule_warnings
+            .iter()
+            .filter(|rw| {
+                !rw.dir.is_empty()
+                    && (crate::schema::path_in_dir(&c.path, &rw.dir)
+                        || ancestor_paths
+                            .iter()
+                            .any(|path| crate::schema::path_in_dir(path, &rw.dir)))
+            })
+            .map(|rw| rw.message.clone())
+            .collect();
+        let mut produced_for_controller = false;
         for em in &effective_methods {
             let m = &em.method;
             if (em.is_inherited && scope.method_line.is_some())
@@ -1502,6 +1596,13 @@ pub fn generate_with_project(
                             &cleaned,
                             verb,
                         );
+                        schemas
+                            .op_warnings
+                            .extend(controller_broken_warnings.iter().cloned());
+                        schemas
+                            .op_warnings
+                            .extend(controller_rule_warnings.iter().cloned());
+                        produced_for_controller = true;
                         let cond = route_conditions(&m.annotations, &effective_class);
                         let verb_lower = verb.to_lowercase();
                         let current_is_feign = has(&effective_class.annotations, "FeignClient");
@@ -1820,6 +1921,9 @@ pub fn generate_with_project(
                     }
                 }
             }
+        }
+        if !produced_for_controller && !controller_broken_warnings.is_empty() {
+            unscoped_warnings.extend(controller_broken_warnings);
         }
     }
     // 只在同路径同方法的模块间匹配镜像。等所有条件变体就绪后再判断，避免依赖扫描顺序。

@@ -312,6 +312,161 @@ impl<'a> ClassIndex<'a> {
     }
 }
 
+pub(crate) fn path_in_dir(path: &str, dir: &str) -> bool {
+    dir.is_empty()
+        || path == dir
+        || (path.starts_with(dir) && path.as_bytes().get(dir.len()) == Some(&b'/'))
+}
+
+fn broken_matches_qualified(broken: &source::BrokenSource, qualified: &str) -> bool {
+    if broken.qualified_names.contains(qualified) {
+        return true;
+    }
+    if broken.package.is_empty() {
+        let rel = qualified.replace('.', "/");
+        for ext in ["java", "kt"] {
+            let suffix = format!("/{rel}.{ext}");
+            if broken.path == format!("{rel}.{ext}") || broken.path.ends_with(&suffix) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+pub(crate) fn matching_broken_qualified_warnings(
+    broken: &[source::BrokenSource],
+    qualified: &str,
+) -> Vec<String> {
+    if broken.is_empty() || qualified.is_empty() {
+        return Vec::new();
+    }
+    broken
+        .iter()
+        .filter(|b| broken_matches_qualified(b, qualified))
+        .map(|b| b.warning.clone())
+        .collect::<BTreeSet<_>>()
+        .into_iter()
+        .collect()
+}
+
+pub(crate) fn matching_broken_warnings(
+    broken: &[source::BrokenSource],
+    name: &str,
+    ctx: &Class,
+) -> Vec<String> {
+    if broken.is_empty() || name.is_empty() {
+        return Vec::new();
+    }
+    let collect = |pred: &dyn Fn(&source::BrokenSource) -> bool| -> Vec<String> {
+        broken
+            .iter()
+            .filter(|b| pred(b))
+            .map(|b| b.warning.clone())
+            .collect::<BTreeSet<_>>()
+            .into_iter()
+            .collect()
+    };
+
+    if let Some((head, tail)) = name.split_once('.') {
+        let mut hits = collect(&|b| broken_matches_qualified(b, name));
+        if !hits.is_empty() {
+            return hits;
+        }
+        if !ctx.package.is_empty() {
+            let same_pkg = format!("{}.{name}", ctx.package);
+            hits = collect(&|b| broken_matches_qualified(b, &same_pkg));
+            if !hits.is_empty() {
+                return hits;
+            }
+        }
+        let explicit_heads: BTreeSet<&str> = ctx
+            .imports
+            .iter()
+            .filter(|i| !i.ends_with(".*") && i.rsplit('.').next() == Some(head))
+            .map(String::as_str)
+            .collect();
+        if !explicit_heads.is_empty() {
+            hits = collect(&|b| {
+                explicit_heads.iter().any(|imp| {
+                    broken_matches_qualified(b, &format!("{imp}.{tail}"))
+                        || broken_matches_qualified(b, imp)
+                })
+            });
+            if !hits.is_empty() {
+                return hits;
+            }
+        }
+        let wildcard_pkgs: Vec<&str> = ctx
+            .imports
+            .iter()
+            .filter_map(|i| i.strip_suffix(".*"))
+            .collect();
+        if !wildcard_pkgs.is_empty() {
+            hits = collect(&|b| {
+                wildcard_pkgs.iter().any(|pkg| {
+                    broken_matches_qualified(b, &format!("{pkg}.{name}"))
+                        || broken_matches_qualified(b, &format!("{pkg}.{head}"))
+                })
+            });
+            if !hits.is_empty() {
+                return hits;
+            }
+        }
+        hits = collect(&|b| {
+            b.package == ctx.package
+                && (b.simple_names.contains(name) || b.simple_names.contains(head))
+        });
+        if !hits.is_empty() {
+            return hits;
+        }
+        if explicit_heads.is_empty() && Schemas::external_name(head, ctx) == head {
+            return collect(&|b| b.simple_names.contains(name) || b.simple_names.contains(head));
+        }
+        return Vec::new();
+    }
+
+    let explicit: BTreeSet<&str> = ctx
+        .imports
+        .iter()
+        .filter(|i| !i.ends_with(".*") && i.rsplit('.').next() == Some(name))
+        .map(String::as_str)
+        .collect();
+    if !explicit.is_empty() {
+        return collect(&|b| explicit.iter().any(|q| broken_matches_qualified(b, q)));
+    }
+    if !ctx.package.is_empty() {
+        let same_pkg = format!("{}.{name}", ctx.package);
+        let hits = collect(&|b| {
+            broken_matches_qualified(b, &same_pkg)
+                || (b.package == ctx.package && b.simple_names.contains(name))
+        });
+        if !hits.is_empty() {
+            return hits;
+        }
+    }
+    let wildcard_pkgs: Vec<&str> = ctx
+        .imports
+        .iter()
+        .filter_map(|i| i.strip_suffix(".*"))
+        .collect();
+    if !wildcard_pkgs.is_empty() {
+        let hits = collect(&|b| {
+            wildcard_pkgs.iter().any(|pkg| {
+                broken_matches_qualified(b, &format!("{pkg}.{name}"))
+                    || (b.package == *pkg && b.simple_names.contains(name))
+            })
+        });
+        if !hits.is_empty() {
+            return hits;
+        }
+    }
+    if Schemas::external_name(name, ctx) != name {
+        return Vec::new();
+    }
+    collect(&|b| b.simple_names.contains(name))
+}
+
 pub struct Schemas<'a> {
     pub classes: &'a [Class],
     pub components: BTreeMap<String, Value>,
@@ -327,12 +482,22 @@ pub struct Schemas<'a> {
     types: BTreeMap<String, Type>,
     project: crate::project::ProjectContext,
     pub(crate) index: ClassIndex<'a>,
+    broken_sources: &'a [source::BrokenSource],
+    rule_warnings: &'a [crate::rules::RuleWarning],
 }
 impl<'a> Schemas<'a> {
     pub fn new(classes: &'a [Class]) -> Self {
         Self::with_project(classes, &crate::project::ProjectContext::default())
     }
     pub fn with_project(classes: &'a [Class], project: &crate::project::ProjectContext) -> Self {
+        Self::with_diagnostics(classes, project, &[], &[])
+    }
+    pub fn with_diagnostics(
+        classes: &'a [Class],
+        project: &crate::project::ProjectContext,
+        broken_sources: &'a [source::BrokenSource],
+        rule_warnings: &'a [crate::rules::RuleWarning],
+    ) -> Self {
         Self {
             classes,
             components: BTreeMap::new(),
@@ -348,6 +513,26 @@ impl<'a> Schemas<'a> {
             types: BTreeMap::new(),
             project: project.clone(),
             index: ClassIndex::new(classes),
+            broken_sources,
+            rule_warnings,
+        }
+    }
+    fn warn_model_rules(&mut self, class: &Class) {
+        if class.is_external || class.path.is_empty() {
+            return;
+        }
+        let msgs: Vec<String> = self
+            .rule_warnings
+            .iter()
+            .filter(|rw| {
+                !rw.dir.is_empty()
+                    && !rw.message.contains("class.prefix.path")
+                    && path_in_dir(&class.path, &rw.dir)
+            })
+            .map(|rw| rw.message.clone())
+            .collect();
+        for msg in msgs {
+            self.warn(msg);
         }
     }
     pub fn begin_operation(&mut self) {
@@ -672,6 +857,9 @@ impl<'a> Schemas<'a> {
                 "无法解析类型 {signature}（{}），{reason}",
                 ctx.path
             ));
+            for w in matching_broken_warnings(self.broken_sources, &ty.name, ctx) {
+                self.warn(w);
+            }
             return json!({"type":"object","description":format!("未解析类型：{signature}"),"x-apifox-unresolved":signature});
         };
         let resolved = Type {
@@ -687,6 +875,14 @@ impl<'a> Schemas<'a> {
         if !self.components.contains_key(&key) && !self.active.contains(&key) {
             self.active.insert(key.clone());
             self.active_stack.push(key.clone());
+            if class.is_external {
+                for w in matching_broken_qualified_warnings(self.broken_sources, &class.qualified())
+                {
+                    self.warn(w);
+                }
+            } else {
+                self.warn_model_rules(class);
+            }
             let bindings: BTreeMap<_, _> = class
                 .generics
                 .iter()
@@ -1041,6 +1237,13 @@ impl<'a> Schemas<'a> {
         if !seen.insert(class.qualified()) {
             return;
         }
+        if class.is_external {
+            for w in matching_broken_qualified_warnings(self.broken_sources, &class.qualified()) {
+                self.warn(w);
+            }
+        } else {
+            self.warn_model_rules(class);
+        }
         for base in &class.bases {
             let ty = Type::parse(base).substitute(bindings);
             if matches!(
@@ -1083,6 +1286,9 @@ impl<'a> Schemas<'a> {
                 self.fields(parent, &b, props, required, additional, seen);
             } else {
                 self.warn(format!("无法解析父类型 {base}（{}）", class.path));
+                for w in matching_broken_warnings(self.broken_sources, &ty.name, class) {
+                    self.warn(w);
+                }
             }
         }
         let ignored_props: BTreeSet<String> =
