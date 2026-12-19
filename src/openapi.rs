@@ -468,7 +468,7 @@ fn is_multipart_type(ty: &Type, ctx: &Class, schemas: &mut Schemas) -> bool {
     if simple == "MultipartFile" {
         return true;
     }
-    if matches!(simple, "FilePart" | "Part") && schemas.resolve(&ty.name, ctx).is_none() {
+    if matches!(simple, "FilePart" | "Part") && schemas.resolve_type(ty, ctx).is_none() {
         let external = Schemas::external_name(&ty.name, ctx);
         if matches!(
             external.as_str(),
@@ -661,7 +661,7 @@ fn operation(
             }
             continue;
         }
-        if ann.is_none() && loc == "query" && schemas.resolve(&ty.name, declaration).is_some() {
+        if ann.is_none() && loc == "query" && schemas.resolve_type(&ty, declaration).is_some() {
             let reference = schema
                 .get("$ref")
                 .or_else(|| schema.pointer("/allOf/0/$ref"))

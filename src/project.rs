@@ -140,9 +140,17 @@ impl ProjectSettings {
             }
         }
     }
-    pub fn broken_java(&mut self, text: &str, warning: String) {
-        if text.contains("cn.hutool.core.lang.tree") && text.contains("DEFAULT_CONFIG") {
-            self.broken_tree_warnings.insert(warning);
+    pub fn broken_java(&mut self, path: &str, text: &str, warning: String) {
+        if !text.contains("cn.hutool.core.lang.tree") || !text.contains("DEFAULT_CONFIG") {
+            return;
+        }
+        let tokens = source::lex_with_mode(text, path.ends_with(".kt"));
+        let t = |i: usize| tokens.get(i).map(|t| t.text.as_str()).unwrap_or("");
+        for i in 0..tokens.len() {
+            if t(i) == "TreeNodeConfig" && t(i + 1) == "." && t(i + 2) == "DEFAULT_CONFIG" {
+                self.broken_tree_warnings.insert(warning);
+                break;
+            }
         }
     }
     pub fn finish(self) -> ProjectContext {

@@ -471,7 +471,7 @@ fn load_project_sources(
                         issues.join("；"),
                         rel
                     );
-                    settings.broken_java(&text, msg.clone());
+                    settings.broken_java(&rel, &text, msg.clone());
                     broken_sources.push(source::broken_source_summary(&rel, &text, msg.clone()));
                     syntax_warnings.push(msg);
                 }
@@ -4984,5 +4984,110 @@ mod tests {
         assert!(selected.warnings.is_empty(), "{:?}", selected.warnings);
         prepare_upload_confirmation(&h.invocation(), &selected)
             .expect("selection scan on inherited controller should pass");
+    }
+
+    #[test]
+    fn inherited_query_model_parameter_preserves_subclass_module_binding() {
+        let h = openidea_plugin::mock::MockHost::install().with_capabilities(&[
+            "project.read",
+            "editor.read",
+            "storage",
+        ]);
+        h.add_file(
+            "module-a/src/main/java/dto/Filter.java",
+            "package dto;\npublic class Filter { public String keyword; }\n",
+        );
+        h.add_file(
+            "module-b/src/main/java/dto/Filter.java",
+            "package dto;\npublic class Filter {\n",
+        );
+        h.add_file(
+            "module-b/src/main/java/common/Base.java",
+            "package common;\npublic class Base<T> {\n    @GetMapping(\"/find\") public String find(T filter) { return \"ok\"; }\n}\n",
+        );
+        h.add_file(
+            "module-a/src/main/java/api/AController.java",
+            "package api;\nimport common.Base;\nimport dto.Filter;\n@RestController\n@RequestMapping(\"/a\")\npublic class AController extends Base<Filter> {}\n",
+        );
+        host::storage::set(
+            "config:/project",
+            &serde_json::to_string(&Config {
+                project_id: "123".into(),
+                ..Default::default()
+            })
+            .unwrap(),
+        )
+        .unwrap();
+
+        let export = scan(&h.invocation(), "project").unwrap();
+        let ep = export
+            .endpoints
+            .iter()
+            .find(|ep| ep.file == "module-a/src/main/java/api/AController.java")
+            .expect("AController endpoint should be exported");
+        let id = ep.operation["operationId"].as_str().unwrap().to_owned();
+
+        let filtered = filter_export(export, &[id]).unwrap();
+        assert!(filtered.warnings.is_empty(), "{:?}", filtered.warnings);
+        prepare_upload_confirmation(&h.invocation(), &filtered)
+            .expect("AController inherited query model should not be blocked by module-b Filter");
+        let params = filtered.endpoints[0].operation["parameters"]
+            .as_array()
+            .expect("parameters should be an array");
+        assert!(
+            params.iter().any(|p| p["name"] == "keyword"),
+            "Filter.keyword query param should be expanded: {params:?}"
+        );
+
+        h.select_paths(&["module-a/src/main/java/api/AController.java"]);
+        let selected = scan(&h.invocation(), "selection").unwrap();
+        assert_eq!(selected.endpoints.len(), 1);
+        assert!(selected.warnings.is_empty(), "{:?}", selected.warnings);
+        prepare_upload_confirmation(&h.invocation(), &selected)
+            .expect("selection scan on AController should pass");
+    }
+
+    #[test]
+    fn broken_file_with_local_default_config_variable_does_not_block_tree_endpoints() {
+        let h = openidea_plugin::mock::MockHost::install().with_capabilities(&[
+            "project.read",
+            "editor.read",
+            "storage",
+        ]);
+        h.add_file(
+            "src/config/LocalTreeConfig.java",
+            "package config;\nimport cn.hutool.core.lang.tree.TreeNodeConfig;\npublic class LocalTreeConfig {\n    static final TreeNodeConfig DEFAULT_CONFIG = new TreeNodeConfig();\n",
+        );
+        h.add_file(
+            "src/api/TreeController.java",
+            "@RestController\n@RequestMapping(\"/api\")\npublic class TreeController {\n    @GetMapping(\"/tree\") public cn.hutool.core.lang.tree.Tree<Long> tree() { return null; }\n}\n",
+        );
+        host::storage::set(
+            "config:/project",
+            &serde_json::to_string(&Config {
+                project_id: "123".into(),
+                ..Default::default()
+            })
+            .unwrap(),
+        )
+        .unwrap();
+
+        let export = scan(&h.invocation(), "project").unwrap();
+        assert_eq!(export.endpoints.len(), 1);
+        let id = export.endpoints[0].operation["operationId"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        let filtered = filter_export(export, &[id]).unwrap();
+        assert!(filtered.warnings.is_empty(), "{:?}", filtered.warnings);
+        prepare_upload_confirmation(&h.invocation(), &filtered)
+            .expect("Tree endpoint should not be blocked by local DEFAULT_CONFIG variable");
+
+        h.select_paths(&["src/api/TreeController.java"]);
+        let selected = scan(&h.invocation(), "selection").unwrap();
+        assert_eq!(selected.endpoints.len(), 1);
+        assert!(selected.warnings.is_empty(), "{:?}", selected.warnings);
+        prepare_upload_confirmation(&h.invocation(), &selected)
+            .expect("selection scan on TreeController should pass");
     }
 }

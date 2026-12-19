@@ -1001,7 +1001,10 @@ impl<'a> Schemas<'a> {
             ResolveOutcome::Missing => None,
         }
     }
-    fn resolve_type(&mut self, ty: &Type, ctx: &Class) -> Option<&'a Class> {
+    pub(crate) fn resolve_type(&mut self, ty: &Type, ctx: &Class) -> Option<&'a Class> {
+        if ty.is_type_var {
+            return None;
+        }
         if !ty.module_path.is_empty()
             && let Some(c) = self
                 .index
@@ -1178,7 +1181,7 @@ impl<'a> Schemas<'a> {
                 | "JsonElement"
         ) {
             let external = self
-                .resolve(&ty.name, ctx)
+                .resolve_type(ty, ctx)
                 .map(Class::qualified)
                 .unwrap_or_else(|| Self::external_name(&ty.name, ctx));
             match external.as_str() {
@@ -1193,7 +1196,7 @@ impl<'a> Schemas<'a> {
                 | "org.springframework.http.codec.multipart.Part"
                 | "jakarta.servlet.http.Part"
                 | "javax.servlet.http.Part" => {
-                    if self.resolve(&ty.name, ctx).is_none() {
+                    if self.resolve_type(ty, ctx).is_none() {
                         return json!({"type":"string","format":"binary"});
                     }
                 }
@@ -1265,7 +1268,7 @@ impl<'a> Schemas<'a> {
         if (ty.name == "Map.Entry"
             || ty.name == "java.util.Map.Entry"
             || (simple == "Entry" && Self::external_name(&ty.name, ctx) == "java.util.Map.Entry"))
-            && self.resolve(&ty.name, ctx).is_none()
+            && self.resolve_type(ty, ctx).is_none()
         {
             return json!({
                 "type": "object",
@@ -1740,7 +1743,7 @@ impl<'a> Schemas<'a> {
                     .unwrap_or_else(|| Type::parse("Object"));
                 *additional = Some(self.schema(&value, class));
                 self.notice(format!("{} 继承 Map，动态字段按 additionalProperties 保留，声明中未确定的键不会推测（{}）", class.name, class.path));
-            } else if let Some(parent) = self.resolve(&ty.name, class) {
+            } else if let Some(parent) = self.resolve_type(&ty, class) {
                 let canonical = self.canonical(&ty, class);
                 let b = parent
                     .generics

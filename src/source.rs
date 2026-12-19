@@ -177,7 +177,7 @@ pub fn lex(source: &str) -> Vec<Token> {
     lex_with_mode(source, false)
 }
 
-fn lex_with_mode(source: &str, kotlin: bool) -> Vec<Token> {
+pub(crate) fn lex_with_mode(source: &str, kotlin: bool) -> Vec<Token> {
     let bytes = source.as_bytes();
     let mut out = Vec::new();
     let (mut i, mut line) = (0usize, 0u32);
