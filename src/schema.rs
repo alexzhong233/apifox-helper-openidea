@@ -324,10 +324,22 @@ impl<'a> ClassIndex<'a> {
     }
 
     pub(crate) fn resolve_qualified(&self, q: &str, ctx: &Class) -> ResolveOutcome<'a> {
+        self.resolve_qualified_with_request_mod(q, ctx, None)
+    }
+
+    pub(crate) fn resolve_qualified_with_request_mod(
+        &self,
+        q: &str,
+        ctx: &Class,
+        req_mod: Option<&str>,
+    ) -> ResolveOutcome<'a> {
         if let Some(c) = self.get_qualified_for(q, ctx) {
-            return self.resolve_found_or_broken(c, ctx);
+            return self.resolve_found_or_broken_with_request_mod(c, ctx, req_mod);
         }
-        let broken = self.broken_for_qualified(q, true, Some(source_module_path(&ctx.path)));
+        let ctx_mod = (!ctx.is_external)
+            .then(|| source_module_path(&ctx.path))
+            .or(req_mod);
+        let broken = self.broken_for_qualified(q, true, ctx_mod);
         if !broken.is_empty() {
             return ResolveOutcome::Broken {
                 warnings: broken,
@@ -442,15 +454,42 @@ impl<'a> ClassIndex<'a> {
             .collect()
     }
 
-    fn is_relevant_workspace_module_for_external(&self, ctx: &Class, broken_mod: &str) -> bool {
-        if ctx.is_external {
-            return false;
+    pub(crate) fn has_relevant_broken_source(&self, req_mod: &str) -> bool {
+        self.broken_sources.iter().any(|b| {
+            let broken_mod = source_module_path(&b.path);
+            broken_mod == req_mod
+                || self
+                    .module_deps
+                    .get(req_mod)
+                    .is_some_and(|deps| deps.contains(broken_mod))
+        })
+    }
+
+    fn effective_request_module<'b>(
+        &self,
+        ctx: &'b Class,
+        req_mod: Option<&'b str>,
+    ) -> Option<&'b str> {
+        if !ctx.is_external {
+            Some(source_module_path(&ctx.path))
+        } else {
+            req_mod
         }
-        let ctx_mod = source_module_path(&ctx.path);
-        broken_mod == ctx_mod
+    }
+
+    fn is_relevant_workspace_module_for_external(
+        &self,
+        ctx: &Class,
+        req_mod: Option<&str>,
+        broken_mod: &str,
+    ) -> bool {
+        let Some(effective_mod) = self.effective_request_module(ctx, req_mod) else {
+            return false;
+        };
+        broken_mod == effective_mod
             || self
                 .module_deps
-                .get(ctx_mod)
+                .get(effective_mod)
                 .is_some_and(|deps| deps.contains(broken_mod))
     }
 
@@ -458,17 +497,21 @@ impl<'a> ClassIndex<'a> {
         &self,
         qualified: &str,
         ctx: &Class,
+        req_mod: Option<&str>,
         allow_inferred: bool,
     ) -> Vec<String> {
         if self.broken_sources.is_empty() || qualified.is_empty() {
             return Vec::new();
         }
-        let ctx_mod = source_module_path(&ctx.path);
+        let ctx_mod = self.effective_request_module(ctx, req_mod);
         self.broken_sources
             .iter()
             .filter(|b| {
-                self.is_relevant_workspace_module_for_external(ctx, source_module_path(&b.path))
-                    && self.broken_matches_qualified(b, qualified, allow_inferred, Some(ctx_mod))
+                self.is_relevant_workspace_module_for_external(
+                    ctx,
+                    req_mod,
+                    source_module_path(&b.path),
+                ) && self.broken_matches_qualified(b, qualified, allow_inferred, ctx_mod)
             })
             .map(|b| b.warning.clone())
             .collect::<BTreeSet<_>>()
@@ -477,9 +520,19 @@ impl<'a> ClassIndex<'a> {
     }
 
     fn resolve_found_or_broken(&self, c: &'a Class, ctx: &Class) -> ResolveOutcome<'a> {
+        self.resolve_found_or_broken_with_request_mod(c, ctx, None)
+    }
+
+    fn resolve_found_or_broken_with_request_mod(
+        &self,
+        c: &'a Class,
+        ctx: &Class,
+        req_mod: Option<&str>,
+    ) -> ResolveOutcome<'a> {
         if c.is_external {
             let qualified = c.qualified();
-            let warnings = self.broken_for_qualified_in_relevant_modules(&qualified, ctx, true);
+            let warnings =
+                self.broken_for_qualified_in_relevant_modules(&qualified, ctx, req_mod, true);
             if !warnings.is_empty() {
                 return ResolveOutcome::Broken {
                     warnings,
@@ -597,12 +650,23 @@ impl<'a> ClassIndex<'a> {
         ctx: &Class,
         respect_external: bool,
     ) -> ResolveOutcome<'a> {
+        self.resolve_with_request_mod(name, ctx, respect_external, None)
+    }
+
+    pub(crate) fn resolve_with_request_mod(
+        &self,
+        name: &str,
+        ctx: &Class,
+        respect_external: bool,
+        req_mod: Option<&str>,
+    ) -> ResolveOutcome<'a> {
         let ctx_mod = source_module_path(&ctx.path);
+        let broken_ctx_mod = self.effective_request_module(ctx, req_mod);
         if name.contains('.') {
             if let Some(c) = self.get_qualified_for(name, ctx) {
-                return self.resolve_found_or_broken(c, ctx);
+                return self.resolve_found_or_broken_with_request_mod(c, ctx, req_mod);
             }
-            let broken = self.broken_for_qualified(name, true, Some(ctx_mod));
+            let broken = self.broken_for_qualified(name, true, broken_ctx_mod);
             if !broken.is_empty() {
                 return ResolveOutcome::Broken {
                     warnings: broken,
@@ -610,13 +674,13 @@ impl<'a> ClassIndex<'a> {
                 };
             }
             if let Some((head, tail)) = name.split_once('.') {
-                match self.resolve(head, ctx, false) {
+                match self.resolve_with_request_mod(head, ctx, false, req_mod) {
                     ResolveOutcome::Found(outer) => {
                         let candidate = format!("{}.{tail}", outer.qualified());
                         if let Some(c) = self.get_qualified_for(&candidate, ctx) {
-                            return self.resolve_found_or_broken(c, ctx);
+                            return self.resolve_found_or_broken_with_request_mod(c, ctx, req_mod);
                         }
-                        let broken = self.broken_for_qualified(&candidate, true, Some(ctx_mod));
+                        let broken = self.broken_for_qualified(&candidate, true, broken_ctx_mod);
                         if !broken.is_empty() {
                             return ResolveOutcome::Broken {
                                 warnings: broken,
@@ -642,14 +706,14 @@ impl<'a> ClassIndex<'a> {
                 {
                     let candidate = format!("{imp}.{tail}");
                     if let Some(c) = self.get_qualified_for(&candidate, ctx) {
-                        return self.resolve_found_or_broken(c, ctx);
+                        return self.resolve_found_or_broken_with_request_mod(c, ctx, req_mod);
                     }
                     let broken: Vec<String> = self
                         .broken_sources
                         .iter()
                         .filter(|b| {
-                            self.broken_matches_qualified(b, &candidate, true, Some(ctx_mod))
-                                || self.broken_matches_qualified(b, imp, true, Some(ctx_mod))
+                            self.broken_matches_qualified(b, &candidate, true, broken_ctx_mod)
+                                || self.broken_matches_qualified(b, imp, true, broken_ctx_mod)
                         })
                         .map(|b| b.warning.clone())
                         .collect::<BTreeSet<_>>()
@@ -676,7 +740,7 @@ impl<'a> ClassIndex<'a> {
             buf.push('.');
             buf.push_str(name);
             if let Some(c) = self.get_qualified_for(&buf, ctx) {
-                return self.resolve_found_or_broken(c, ctx);
+                return self.resolve_found_or_broken_with_request_mod(c, ctx, req_mod);
             }
             let broken = self.broken_for_qualified_in_module(&buf, ctx_mod, false);
             if !broken.is_empty() {
@@ -702,9 +766,9 @@ impl<'a> ClassIndex<'a> {
                 ResolveOutcome::Ambiguous(explicit.into_iter().map(str::to_owned).collect())
             } else if let Some(w) = explicit.first() {
                 if let Some(c) = self.get_qualified_for(w, ctx) {
-                    self.resolve_found_or_broken(c, ctx)
+                    self.resolve_found_or_broken_with_request_mod(c, ctx, req_mod)
                 } else {
-                    let broken = self.broken_for_qualified(w, true, Some(ctx_mod));
+                    let broken = self.broken_for_qualified(w, true, broken_ctx_mod);
                     if !broken.is_empty() {
                         ResolveOutcome::Broken {
                             warnings: broken,
@@ -725,7 +789,7 @@ impl<'a> ClassIndex<'a> {
         }
         buf.push_str(name);
         if let Some(c) = self.get_qualified_for(&buf, ctx) {
-            return self.resolve_found_or_broken(c, ctx);
+            return self.resolve_found_or_broken_with_request_mod(c, ctx, req_mod);
         }
         let broken_same_pkg: Vec<String> = self
             .broken_sources
@@ -733,7 +797,7 @@ impl<'a> ClassIndex<'a> {
             .filter(|b| {
                 (!self.has_workspace_qualified_in_module(&buf, ctx_mod)
                     || source_module_path(&b.path) == ctx_mod)
-                    && self.broken_matches_qualified(b, &buf, false, Some(ctx_mod))
+                    && self.broken_matches_qualified(b, &buf, false, broken_ctx_mod)
             })
             .map(|b| b.warning.clone())
             .collect::<BTreeSet<_>>()
@@ -768,14 +832,14 @@ impl<'a> ClassIndex<'a> {
                 let broken_mod = source_module_path(&b.path);
                 let broken_applies = match resolved_in_index {
                     Some(found) if found.is_external => {
-                        self.is_relevant_workspace_module_for_external(ctx, broken_mod)
+                        self.is_relevant_workspace_module_for_external(ctx, req_mod, broken_mod)
                     }
                     Some(found) => {
                         broken_mod == ctx_mod || broken_mod == source_module_path(&found.path)
                     }
                     None => true,
                 };
-                if broken_applies && self.broken_matches_qualified(b, &buf, false, Some(ctx_mod)) {
+                if broken_applies && self.broken_matches_qualified(b, &buf, false, broken_ctx_mod) {
                     broken_wildcard.insert(b.warning.clone());
                     if broken_wildcard_qualified.is_none() {
                         broken_wildcard_qualified = Some(buf.clone());
@@ -796,7 +860,7 @@ impl<'a> ClassIndex<'a> {
                 .first()
                 .and_then(|w| self.get_qualified_for(w, ctx))
             {
-                self.resolve_found_or_broken(c, ctx)
+                self.resolve_found_or_broken_with_request_mod(c, ctx, req_mod)
             } else {
                 ResolveOutcome::Missing
             };
@@ -815,7 +879,7 @@ impl<'a> ClassIndex<'a> {
             }
             buf.push_str(name);
             for b in self.broken_sources {
-                if self.broken_matches_qualified(b, &buf, true, Some(ctx_mod)) {
+                if self.broken_matches_qualified(b, &buf, true, broken_ctx_mod) {
                     broken_recovery.insert(b.warning.clone());
                     if broken_recovery_qualified.is_none() {
                         broken_recovery_qualified = Some(buf.clone());
@@ -828,7 +892,7 @@ impl<'a> ClassIndex<'a> {
                 buf.push('.');
                 buf.push_str(name);
                 for b in self.broken_sources {
-                    if self.broken_matches_qualified(b, &buf, true, Some(ctx_mod)) {
+                    if self.broken_matches_qualified(b, &buf, true, broken_ctx_mod) {
                         broken_recovery.insert(b.warning.clone());
                         if broken_recovery_qualified.is_none() {
                             broken_recovery_qualified = Some(buf.clone());
@@ -982,6 +1046,7 @@ pub struct Schemas<'a> {
     project: crate::project::ProjectContext,
     pub(crate) index: ClassIndex<'a>,
     rule_warnings: &'a [crate::rules::RuleWarning],
+    request_module_stack: Vec<String>,
 }
 impl<'a> Schemas<'a> {
     pub fn new(classes: &'a [Class]) -> Self {
@@ -1016,6 +1081,26 @@ impl<'a> Schemas<'a> {
                 project.module_deps.clone(),
             ),
             rule_warnings,
+            request_module_stack: Vec::new(),
+        }
+    }
+    fn effective_request_module<'b>(&'b self, ctx: &'b Class) -> Option<&'b str> {
+        if !ctx.is_external {
+            Some(source_module_path(&ctx.path))
+        } else {
+            self.request_module_stack.last().map(String::as_str)
+        }
+    }
+    fn external_cache_module_id(&self, class: &Class, req_mod: Option<&str>) -> String {
+        if !class.is_external {
+            return class_module_id(class);
+        }
+        if let Some(rm) = req_mod
+            && self.index.has_relevant_broken_source(rm)
+        {
+            format!("ext-ctx:{rm}")
+        } else {
+            String::new()
         }
     }
     fn warn_model_rules(&mut self, class: &Class) {
@@ -1040,6 +1125,14 @@ impl<'a> Schemas<'a> {
         self.op_warnings.clear();
         self.op_notices.clear();
         self.op_touched.clear();
+        self.request_module_stack.clear();
+    }
+    pub fn begin_operation_for(&mut self, controller: &Class) {
+        self.begin_operation();
+        if !controller.is_external {
+            self.request_module_stack
+                .push(source_module_path(&controller.path).to_string());
+        }
     }
     pub fn warn(&mut self, msg: String) {
         self.warnings.insert(msg.clone());
@@ -1064,7 +1157,11 @@ impl<'a> Schemas<'a> {
         }
     }
     pub fn resolve(&mut self, name: &str, ctx: &Class) -> Option<&'a Class> {
-        match self.index.resolve(name, ctx, true) {
+        let req_mod = self.effective_request_module(ctx).map(str::to_owned);
+        match self
+            .index
+            .resolve_with_request_mod(name, ctx, true, req_mod.as_deref())
+        {
             ResolveOutcome::Found(c) => Some(c),
             ResolveOutcome::Ambiguous(candidates) => {
                 self.warn(format!(
@@ -1097,13 +1194,21 @@ impl<'a> Schemas<'a> {
         self.resolve(&ty.name, ctx)
     }
     fn canonical(&mut self, ty: &Type, ctx: &Class) -> Type {
+        let req_mod = self.effective_request_module(ctx).map(str::to_owned);
         let (name, module_path, is_var) = if ty.is_type_var {
             (ty.name.clone(), String::new(), true)
         } else if !ty.module_path.is_empty() {
             (ty.name.clone(), ty.module_path.clone(), false)
         } else {
-            match self.index.resolve(&ty.name, ctx, true) {
-                ResolveOutcome::Found(c) => (c.qualified(), class_module_id(c), false),
+            match self
+                .index
+                .resolve_with_request_mod(&ty.name, ctx, true, req_mod.as_deref())
+            {
+                ResolveOutcome::Found(c) => (
+                    c.qualified(),
+                    self.external_cache_module_id(c, req_mod.as_deref()),
+                    false,
+                ),
                 ResolveOutcome::Ambiguous(candidates) => {
                     self.warn(format!(
                         "类型 {} 存在歧义（{}）：{}，未选择任一模型",
@@ -1420,9 +1525,10 @@ impl<'a> Schemas<'a> {
             ));
             return json!({"type":"object","description":format!("未解析类型：{signature}"),"x-apifox-unresolved":signature});
         };
+        let req_mod = self.effective_request_module(ctx).map(str::to_owned);
         let resolved = Type {
             name,
-            module_path: class_module_id(class),
+            module_path: self.external_cache_module_id(class, req_mod.as_deref()),
             is_type_var: false,
             args: ty.args.iter().map(|t| self.canonical(t, ctx)).collect(),
             ..ty.clone()
@@ -1435,6 +1541,11 @@ impl<'a> Schemas<'a> {
         if !self.components.contains_key(&key) && !self.active.contains(&key) {
             self.active.insert(key.clone());
             self.active_stack.push(key.clone());
+            if let Some(rm) = req_mod {
+                self.request_module_stack.push(rm);
+            } else {
+                self.request_module_stack.push(String::new());
+            }
             self.warn_model_rules(class);
             let bindings: BTreeMap<_, _> = class
                 .generics
@@ -1486,6 +1597,7 @@ impl<'a> Schemas<'a> {
                 shape["title"] = json!(title);
             }
             self.components.insert(key.clone(), shape);
+            self.request_module_stack.pop();
             self.active_stack.pop();
             self.active.remove(&key);
         }
@@ -1833,7 +1945,17 @@ impl<'a> Schemas<'a> {
                     .cloned()
                     .zip(canonical.args)
                     .collect();
+                let pushed = if !class.is_external && parent.is_external {
+                    self.request_module_stack
+                        .push(source_module_path(&class.path).to_string());
+                    true
+                } else {
+                    false
+                };
                 self.fields(parent, &b, props, required, additional, seen);
+                if pushed {
+                    self.request_module_stack.pop();
+                }
             } else {
                 self.warn(format!("无法解析父类型 {base}（{}）", class.path));
             }

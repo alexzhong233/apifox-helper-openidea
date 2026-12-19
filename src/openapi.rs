@@ -497,7 +497,7 @@ fn operation(
     verb: &str,
 ) -> Value {
     let m = &em.method;
-    schemas.begin_operation();
+    schemas.begin_operation_for(class);
     let title = crate::documentation::operation_title(m);
     let folder = crate::documentation::controller_title(class);
     let tags = crate::documentation::operation_tags(class, m);
@@ -1126,7 +1126,7 @@ fn bound_type(
     bindings: &BTreeMap<String, Type>,
 ) -> Type {
     let mut ignored = BTreeSet::new();
-    bound_type_with_broken(ty, ctx, index, bindings, &mut ignored)
+    bound_type_with_broken(ty, ctx, index, bindings, &mut ignored, None)
 }
 
 fn bound_type_with_broken(
@@ -1135,6 +1135,7 @@ fn bound_type_with_broken(
     index: &ClassIndex,
     bindings: &BTreeMap<String, Type>,
     broken_warnings: &mut BTreeSet<String>,
+    req_mod: Option<&str>,
 ) -> Type {
     if crate::schema::lookup_binding(bindings, &ty.name).is_some() {
         return ty.substitute(bindings);
@@ -1146,12 +1147,14 @@ fn bound_type_with_broken(
             args: ty
                 .args
                 .iter()
-                .map(|arg| bound_type_with_broken(arg, ctx, index, bindings, broken_warnings))
+                .map(|arg| {
+                    bound_type_with_broken(arg, ctx, index, bindings, broken_warnings, req_mod)
+                })
                 .collect(),
             ..ty.clone()
         };
     }
-    let (name, module_path) = match index.resolve(&ty.name, ctx, true) {
+    let (name, module_path) = match index.resolve_with_request_mod(&ty.name, ctx, true, req_mod) {
         ResolveOutcome::Found(c) => (
             c.qualified(),
             if c.is_external {
@@ -1180,7 +1183,7 @@ fn bound_type_with_broken(
         args: ty
             .args
             .iter()
-            .map(|arg| bound_type_with_broken(arg, ctx, index, bindings, broken_warnings))
+            .map(|arg| bound_type_with_broken(arg, ctx, index, bindings, broken_warnings, req_mod))
             .collect(),
         ..ty.clone()
     }
@@ -1207,6 +1210,7 @@ fn collect_ancestors_with_broken<'a>(
     c: &'a Class,
     index: &ClassIndex<'a>,
 ) -> (AncestorBindings<'a>, Vec<String>) {
+    let root_req_mod = (!c.is_external).then(|| source_module_path(&c.path));
     let mut ancestors = Vec::new();
     let mut broken_warnings = BTreeSet::new();
     let mut seen = BTreeSet::new();
@@ -1223,7 +1227,8 @@ fn collect_ancestors_with_broken<'a>(
                 } else {
                     (parsed.name.as_str(), None)
                 };
-            match index.resolve(parent_name, curr, false) {
+            match index.resolve_with_request_mod(parent_name, curr, false, root_req_mod.as_deref())
+            {
                 ResolveOutcome::Found(parent) => {
                     if seen.insert(parent.qualified()) {
                         let bound_args: Vec<Type> = if let Some(args) = prebound_args {
@@ -1239,6 +1244,7 @@ fn collect_ancestors_with_broken<'a>(
                                         index,
                                         &bindings,
                                         &mut broken_warnings,
+                                        root_req_mod.as_deref(),
                                     )
                                 })
                                 .collect()

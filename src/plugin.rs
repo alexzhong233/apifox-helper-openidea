@@ -5626,4 +5626,197 @@ dependencies {
             ep_for("modules/app/src/main/java/api/AppController.java").warnings
         );
     }
+
+    #[test]
+    fn external_envelope_preserves_workspace_provenance_and_cache_isolation() {
+        let mut ext_env = source::parse(
+            "external/ext/Envelope.java",
+            "package ext;\nimport dto.UserDto;\npublic class Envelope { public UserDto data; }\n",
+        )
+        .pop()
+        .unwrap();
+        ext_env.is_external = true;
+
+        let mut ext_dto = source::parse(
+            "external/dto/UserDto.java",
+            "package dto;\npublic class UserDto { public String stale; }\n",
+        )
+        .pop()
+        .unwrap();
+        ext_dto.is_external = true;
+
+        let broken_models = source::broken_source_summary(
+            "models/src/main/java/dto/UserDto.java",
+            "package dto;\npublic class UserDto { public String broken;",
+            "源码语法未完成：第 2 行 { 未闭合（models/src/main/java/dto/UserDto.java），请完成源码编辑后重新扫描".into(),
+        );
+
+        let app_ctrl = source::parse(
+            "app/src/main/java/api/AppController.java",
+            "package api;\nimport ext.Envelope;\n@RestController\n@RequestMapping(\"/app\")\npublic class AppController {\n    @GetMapping(\"/env\") public Envelope env() { return null; }\n}\n",
+        )
+        .pop()
+        .unwrap();
+        let other_ctrl = source::parse(
+            "other/src/main/java/api/OtherController.java",
+            "package api;\nimport ext.Envelope;\n@RestController\n@RequestMapping(\"/other\")\npublic class OtherController {\n    @GetMapping(\"/env\") public Envelope env() { return null; }\n}\n",
+        )
+        .pop()
+        .unwrap();
+
+        let mut module_deps = std::collections::BTreeMap::new();
+        module_deps.insert("app".to_string(), BTreeSet::from(["models".to_string()]));
+        let ctx = crate::project::ProjectContext {
+            module_deps,
+            ..Default::default()
+        };
+
+        for classes in [
+            vec![
+                ext_env.clone(),
+                ext_dto.clone(),
+                other_ctrl.clone(),
+                app_ctrl.clone(),
+            ],
+            vec![ext_env, ext_dto, app_ctrl, other_ctrl],
+        ] {
+            let export = openapi::generate_with_diagnostics(
+                &classes,
+                &Scope::default(),
+                "API",
+                &ctx,
+                std::slice::from_ref(&broken_models),
+                &[],
+            );
+            let ep_for = |file: &str| export.endpoints.iter().find(|ep| ep.file == file).unwrap();
+            let app_ep = ep_for("app/src/main/java/api/AppController.java");
+            let other_ep = ep_for("other/src/main/java/api/OtherController.java");
+            assert!(
+                app_ep
+                    .warnings
+                    .iter()
+                    .any(|w| w.contains("models/src/main/java/dto/UserDto.java")),
+                "app endpoint should retain broken models/UserDto warning through external Envelope: {:?}",
+                app_ep.warnings
+            );
+            assert!(
+                other_ep.warnings.is_empty(),
+                "other endpoint should not be vetoed by unrelated models/UserDto: {:?}",
+                other_ep.warnings
+            );
+        }
+    }
+
+    #[test]
+    fn gradle_centralized_subprojects_if_block_adds_workspace_edge() {
+        let h = openidea_plugin::mock::MockHost::install().with_capabilities(&[
+            "project.read",
+            "editor.read",
+            "storage",
+        ]);
+        h.add_file(
+            "settings.gradle.kts",
+            "include(\":app\", \":models\", \":other\")\n",
+        );
+        h.add_file(
+            "build.gradle.kts",
+            r#"
+subprojects {
+    if (name == "app") {
+        dependencies {
+            implementation(project(":models"))
+        }
+    }
+}
+"#,
+        );
+        let inv = h.invocation();
+        let proj = project(&inv).unwrap();
+        let root = proj.root().unwrap();
+        let module_deps =
+            crate::external::collect_workspace_module_deps(&proj, &root, None).unwrap();
+        assert_eq!(
+            module_deps.get("app").cloned().unwrap_or_default(),
+            BTreeSet::from(["models".to_string()]),
+            "centralized subprojects/if block should add app -> models: {module_deps:?}"
+        );
+        assert!(
+            !module_deps.contains_key("other") && !module_deps.contains_key(""),
+            "unrelated modules should not get models edge: {module_deps:?}"
+        );
+    }
+
+    #[test]
+    fn maven_workspace_edge_requires_matching_effective_version() {
+        let h = openidea_plugin::mock::MockHost::install().with_capabilities(&[
+            "project.read",
+            "editor.read",
+            "storage",
+        ]);
+        h.add_file(
+            "pom.xml",
+            r#"<project>
+    <modelVersion>4.0.0</modelVersion>
+    <groupId>demo</groupId>
+    <artifactId>root</artifactId>
+    <version>1.0</version>
+    <dependencyManagement>
+        <dependencies>
+            <dependency>
+                <groupId>demo</groupId>
+                <artifactId>managed-models</artifactId>
+                <version>1.0</version>
+            </dependency>
+        </dependencies>
+    </dependencyManagement>
+</project>
+"#,
+        );
+        h.add_file(
+            "models/pom.xml",
+            "<project><groupId>demo</groupId><artifactId>models</artifactId><version>2.0</version></project>\n",
+        );
+        h.add_file(
+            "managed-models/pom.xml",
+            "<project><groupId>demo</groupId><artifactId>managed-models</artifactId><version>2.0</version></project>\n",
+        );
+        h.add_file(
+            "app-old/pom.xml",
+            r#"<project>
+    <parent><groupId>demo</groupId><artifactId>root</artifactId><version>1.0</version></parent>
+    <artifactId>app-old</artifactId>
+    <dependencies>
+        <dependency><groupId>demo</groupId><artifactId>models</artifactId><version>1.0</version></dependency>
+        <dependency><groupId>demo</groupId><artifactId>managed-models</artifactId></dependency>
+    </dependencies>
+</project>
+"#,
+        );
+        h.add_file(
+            "app-new/pom.xml",
+            r#"<project>
+    <parent><groupId>demo</groupId><artifactId>root</artifactId><version>1.0</version></parent>
+    <artifactId>app-new</artifactId>
+    <dependencies>
+        <dependency><groupId>demo</groupId><artifactId>models</artifactId><version>2.0</version></dependency>
+    </dependencies>
+</project>
+"#,
+        );
+
+        let inv = h.invocation();
+        let proj = project(&inv).unwrap();
+        let root = proj.root().unwrap();
+        let module_deps =
+            crate::external::collect_workspace_module_deps(&proj, &root, None).unwrap();
+        assert!(
+            !module_deps.contains_key("app-old"),
+            "app-old (version 1.0) should not depend on workspace 2.0 modules: {module_deps:?}"
+        );
+        assert_eq!(
+            module_deps.get("app-new").cloned().unwrap_or_default(),
+            BTreeSet::from(["models".to_string()]),
+            "app-new (version 2.0) should depend on workspace models 2.0: {module_deps:?}"
+        );
+    }
 }
