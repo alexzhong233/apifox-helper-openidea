@@ -298,13 +298,29 @@ impl<'a> ClassIndex<'a> {
     }
 
     fn get_qualified_for(&self, q: &str, ctx: &Class) -> Option<&'a Class> {
+        self.get_qualified_for_with_request_mod(q, ctx, None)
+    }
+
+    fn get_qualified_for_with_request_mod(
+        &self,
+        q: &str,
+        ctx: &Class,
+        req_mod: Option<&str>,
+    ) -> Option<&'a Class> {
         let indices = self.by_qualified.get(q)?;
-        let ctx_mod = source_module_path(&ctx.path);
+        let effective_mod = self.effective_request_module(ctx, req_mod);
+        let deps = effective_mod.and_then(|m| self.module_deps.get(m));
         indices
             .iter()
             .find(|&&idx| {
                 let c = &self.classes[idx];
-                !c.is_external && source_module_path(&c.path) == ctx_mod
+                !c.is_external && effective_mod.is_some_and(|m| source_module_path(&c.path) == m)
+            })
+            .or_else(|| {
+                indices.iter().find(|&&idx| {
+                    let c = &self.classes[idx];
+                    !c.is_external && deps.is_some_and(|d| d.contains(source_module_path(&c.path)))
+                })
             })
             .or_else(|| indices.iter().find(|&&idx| !self.classes[idx].is_external))
             .or_else(|| indices.first())
@@ -333,7 +349,7 @@ impl<'a> ClassIndex<'a> {
         ctx: &Class,
         req_mod: Option<&str>,
     ) -> ResolveOutcome<'a> {
-        if let Some(c) = self.get_qualified_for(q, ctx) {
+        if let Some(c) = self.get_qualified_for_with_request_mod(q, ctx, req_mod) {
             return self.resolve_found_or_broken_with_request_mod(c, ctx, req_mod);
         }
         let ctx_mod = (!ctx.is_external)
@@ -519,10 +535,6 @@ impl<'a> ClassIndex<'a> {
             .collect()
     }
 
-    fn resolve_found_or_broken(&self, c: &'a Class, ctx: &Class) -> ResolveOutcome<'a> {
-        self.resolve_found_or_broken_with_request_mod(c, ctx, None)
-    }
-
     fn resolve_found_or_broken_with_request_mod(
         &self,
         c: &'a Class,
@@ -540,10 +552,12 @@ impl<'a> ClassIndex<'a> {
                 };
             }
         } else {
-            let ctx_mod = source_module_path(&ctx.path);
-            if source_module_path(&c.path) != ctx_mod {
+            let c_mod = source_module_path(&c.path);
+            let effective_mod = self.effective_request_module(ctx, req_mod);
+            if effective_mod.is_some_and(|m| m != c_mod) {
                 let qualified = c.qualified();
-                let warnings = self.broken_for_qualified_in_module(&qualified, ctx_mod, true);
+                let warnings =
+                    self.broken_for_qualified_in_relevant_modules(&qualified, ctx, req_mod, true);
                 if !warnings.is_empty() {
                     return ResolveOutcome::Broken {
                         warnings,
@@ -663,7 +677,7 @@ impl<'a> ClassIndex<'a> {
         let ctx_mod = source_module_path(&ctx.path);
         let broken_ctx_mod = self.effective_request_module(ctx, req_mod);
         if name.contains('.') {
-            if let Some(c) = self.get_qualified_for(name, ctx) {
+            if let Some(c) = self.get_qualified_for_with_request_mod(name, ctx, req_mod) {
                 return self.resolve_found_or_broken_with_request_mod(c, ctx, req_mod);
             }
             let broken = self.broken_for_qualified(name, true, broken_ctx_mod);
@@ -677,7 +691,9 @@ impl<'a> ClassIndex<'a> {
                 match self.resolve_with_request_mod(head, ctx, false, req_mod) {
                     ResolveOutcome::Found(outer) => {
                         let candidate = format!("{}.{tail}", outer.qualified());
-                        if let Some(c) = self.get_qualified_for(&candidate, ctx) {
+                        if let Some(c) =
+                            self.get_qualified_for_with_request_mod(&candidate, ctx, req_mod)
+                        {
                             return self.resolve_found_or_broken_with_request_mod(c, ctx, req_mod);
                         }
                         let broken = self.broken_for_qualified(&candidate, true, broken_ctx_mod);
@@ -705,7 +721,9 @@ impl<'a> ClassIndex<'a> {
                     .filter(|i| !i.ends_with(".*") && i.rsplit('.').next() == Some(head))
                 {
                     let candidate = format!("{imp}.{tail}");
-                    if let Some(c) = self.get_qualified_for(&candidate, ctx) {
+                    if let Some(c) =
+                        self.get_qualified_for_with_request_mod(&candidate, ctx, req_mod)
+                    {
                         return self.resolve_found_or_broken_with_request_mod(c, ctx, req_mod);
                     }
                     let broken: Vec<String> = self
@@ -739,7 +757,7 @@ impl<'a> ClassIndex<'a> {
             buf.push_str(enclosing);
             buf.push('.');
             buf.push_str(name);
-            if let Some(c) = self.get_qualified_for(&buf, ctx) {
+            if let Some(c) = self.get_qualified_for_with_request_mod(&buf, ctx, req_mod) {
                 return self.resolve_found_or_broken_with_request_mod(c, ctx, req_mod);
             }
             let broken = self.broken_for_qualified_in_module(&buf, ctx_mod, false);
@@ -765,7 +783,7 @@ impl<'a> ClassIndex<'a> {
             return if explicit.len() > 1 {
                 ResolveOutcome::Ambiguous(explicit.into_iter().map(str::to_owned).collect())
             } else if let Some(w) = explicit.first() {
-                if let Some(c) = self.get_qualified_for(w, ctx) {
+                if let Some(c) = self.get_qualified_for_with_request_mod(w, ctx, req_mod) {
                     self.resolve_found_or_broken_with_request_mod(c, ctx, req_mod)
                 } else {
                     let broken = self.broken_for_qualified(w, true, broken_ctx_mod);
@@ -788,7 +806,7 @@ impl<'a> ClassIndex<'a> {
             buf.push('.');
         }
         buf.push_str(name);
-        if let Some(c) = self.get_qualified_for(&buf, ctx) {
+        if let Some(c) = self.get_qualified_for_with_request_mod(&buf, ctx, req_mod) {
             return self.resolve_found_or_broken_with_request_mod(c, ctx, req_mod);
         }
         let broken_same_pkg: Vec<String> = self
@@ -822,7 +840,7 @@ impl<'a> ClassIndex<'a> {
             buf.push_str(p);
             buf.push('.');
             buf.push_str(name);
-            let resolved_in_index = self.get_qualified_for(&buf, ctx);
+            let resolved_in_index = self.get_qualified_for_with_request_mod(&buf, ctx, req_mod);
             if resolved_in_index.is_some()
                 || (respect_external && external != name && external == buf)
             {
@@ -835,7 +853,13 @@ impl<'a> ClassIndex<'a> {
                         self.is_relevant_workspace_module_for_external(ctx, req_mod, broken_mod)
                     }
                     Some(found) => {
-                        broken_mod == ctx_mod || broken_mod == source_module_path(&found.path)
+                        let found_mod = source_module_path(&found.path);
+                        broken_mod == ctx_mod
+                            || broken_mod == found_mod
+                            || (broken_ctx_mod.is_some_and(|m| m != found_mod)
+                                && self.is_relevant_workspace_module_for_external(
+                                    ctx, req_mod, broken_mod,
+                                ))
                     }
                     None => true,
                 };
@@ -858,7 +882,7 @@ impl<'a> ClassIndex<'a> {
                 ResolveOutcome::Ambiguous(wildcard)
             } else if let Some(c) = wildcard
                 .first()
-                .and_then(|w| self.get_qualified_for(w, ctx))
+                .and_then(|w| self.get_qualified_for_with_request_mod(w, ctx, req_mod))
             {
                 self.resolve_found_or_broken_with_request_mod(c, ctx, req_mod)
             } else {
@@ -938,9 +962,9 @@ impl<'a> ClassIndex<'a> {
             ResolveOutcome::Ambiguous(candidates)
         } else if let Some(c) = candidates
             .first()
-            .and_then(|w| self.get_qualified_for(w, ctx))
+            .and_then(|w| self.get_qualified_for_with_request_mod(w, ctx, req_mod))
         {
-            self.resolve_found_or_broken(c, ctx)
+            self.resolve_found_or_broken_with_request_mod(c, ctx, req_mod)
         } else {
             ResolveOutcome::Missing
         }

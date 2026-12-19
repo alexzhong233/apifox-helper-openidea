@@ -5871,4 +5871,120 @@ dependencies {
             "app should resolve relative project('models') to custom/app-models and exclude else-branch tools: {module_deps:?}"
         );
     }
+
+    #[test]
+    fn broken_dependency_module_dto_blocks_unrelated_workspace_fallback() {
+        let broken_models = source::broken_source_summary(
+            "models/src/main/java/dto/UserDto.java",
+            "package dto;\npublic class UserDto { public String broken;",
+            "源码语法未完成：第 2 行 { 未闭合（models/src/main/java/dto/UserDto.java），请完成源码编辑后重新扫描".into(),
+        );
+        let tools_dto = source::parse(
+            "tools/src/main/java/dto/UserDto.java",
+            "package dto;\npublic class UserDto { public String fromTools; }\n",
+        )
+        .pop()
+        .unwrap();
+        let app_ctrl = source::parse(
+            "app/src/main/java/api/AppController.java",
+            "package api;\nimport dto.UserDto;\n@RestController\n@RequestMapping(\"/app\")\npublic class AppController {\n    @GetMapping(\"/u\") public UserDto u() { return null; }\n}\n",
+        )
+        .pop()
+        .unwrap();
+        let app_wild = source::parse(
+            "app/src/main/java/api/AppWildController.java",
+            "package api;\nimport dto.*;\n@RestController\n@RequestMapping(\"/app-wild\")\npublic class AppWildController {\n    @GetMapping(\"/u\") public UserDto u() { return null; }\n}\n",
+        )
+        .pop()
+        .unwrap();
+        let tools_ctrl = source::parse(
+            "tools/src/main/java/api/ToolsController.java",
+            "package api;\nimport dto.UserDto;\n@RestController\n@RequestMapping(\"/tools\")\npublic class ToolsController {\n    @GetMapping(\"/u\") public UserDto u() { return null; }\n}\n",
+        )
+        .pop()
+        .unwrap();
+
+        let mut module_deps = std::collections::BTreeMap::new();
+        module_deps.insert("app".to_string(), BTreeSet::from(["models".to_string()]));
+        let ctx = crate::project::ProjectContext {
+            module_deps,
+            ..Default::default()
+        };
+        let export = openapi::generate_with_diagnostics(
+            &[tools_dto, app_ctrl, app_wild, tools_ctrl],
+            &Scope::default(),
+            "API",
+            &ctx,
+            &[broken_models],
+            &[],
+        );
+
+        let ep_for = |file: &str| export.endpoints.iter().find(|ep| ep.file == file).unwrap();
+        for app_file in [
+            "app/src/main/java/api/AppController.java",
+            "app/src/main/java/api/AppWildController.java",
+        ] {
+            assert!(
+                ep_for(app_file)
+                    .warnings
+                    .iter()
+                    .any(|w| w.contains("models/src/main/java/dto/UserDto.java")),
+                "{app_file} should retain broken models/UserDto warning instead of falling back to tools: {:?}",
+                ep_for(app_file).warnings
+            );
+        }
+        assert!(
+            ep_for("tools/src/main/java/api/ToolsController.java")
+                .warnings
+                .is_empty(),
+            "ToolsController should resolve its own UserDto cleanly: {:?}",
+            ep_for("tools/src/main/java/api/ToolsController.java").warnings
+        );
+    }
+
+    #[test]
+    fn gradle_nested_if_inside_dependencies_block_narrows_targets() {
+        let h = openidea_plugin::mock::MockHost::install().with_capabilities(&[
+            "project.read",
+            "editor.read",
+            "storage",
+        ]);
+        h.add_file(
+            "settings.gradle.kts",
+            "include(\":app\", \":models\", \":tools\", \":common\")\n",
+        );
+        h.add_file(
+            "build.gradle.kts",
+            r#"
+subprojects {
+    dependencies {
+        if (project.name == "tools") {
+            implementation(project(":models"))
+        } else if (project.name == "app") {
+            implementation(project(":common"))
+        }
+    }
+}
+"#,
+        );
+        let inv = h.invocation();
+        let proj = project(&inv).unwrap();
+        let root = proj.root().unwrap();
+        let module_deps =
+            crate::external::collect_workspace_module_deps(&proj, &root, None).unwrap();
+        assert_eq!(
+            module_deps.get("tools").cloned().unwrap_or_default(),
+            BTreeSet::from(["models".to_string()]),
+            "tools should depend on models: {module_deps:?}"
+        );
+        assert_eq!(
+            module_deps.get("app").cloned().unwrap_or_default(),
+            BTreeSet::from(["common".to_string()]),
+            "app should depend only on common: {module_deps:?}"
+        );
+        assert!(
+            !module_deps.contains_key("models") && !module_deps.contains_key("common"),
+            "models and common should have no edges: {module_deps:?}"
+        );
+    }
 }
