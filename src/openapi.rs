@@ -1796,9 +1796,10 @@ pub fn generate_with_diagnostics(
             .filter(|rw| {
                 !rw.dir.is_empty()
                     && (crate::schema::path_in_dir(&c.path, &rw.dir)
-                        || ancestor_paths
-                            .iter()
-                            .any(|path| crate::schema::path_in_dir(path, &rw.dir)))
+                        || (!rw.message.contains("class.prefix.path")
+                            && ancestor_paths
+                                .iter()
+                                .any(|path| crate::schema::path_in_dir(path, &rw.dir))))
             })
             .map(|rw| rw.message.clone())
             .collect();

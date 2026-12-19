@@ -9,6 +9,7 @@ pub struct ProjectContext {
     pub conflicts: BTreeSet<String>,
     pub tree_keys: BTreeMap<String, String>,
     pub broken_tree_warnings: Vec<String>,
+    pub module_deps: BTreeMap<String, BTreeSet<String>>,
 }
 impl Default for ProjectContext {
     fn default() -> Self {
@@ -20,6 +21,7 @@ impl Default for ProjectContext {
                 .map(|s| (s.into(), s.into()))
                 .collect(),
             broken_tree_warnings: Vec::new(),
+            module_deps: BTreeMap::new(),
         }
     }
 }
@@ -28,6 +30,7 @@ pub struct ProjectSettings {
     properties: BTreeMap<String, BTreeSet<String>>,
     tree_keys: BTreeMap<String, BTreeSet<String>>,
     broken_tree_warnings: BTreeSet<String>,
+    module_deps: BTreeMap<String, BTreeSet<String>>,
 }
 impl ProjectSettings {
     pub fn config(&mut self, path: &str, text: &str) -> Result<(), String> {
@@ -153,6 +156,9 @@ impl ProjectSettings {
             }
         }
     }
+    pub fn set_module_deps(&mut self, deps: BTreeMap<String, BTreeSet<String>>) {
+        self.module_deps = deps;
+    }
     pub fn finish(self) -> ProjectContext {
         let mut context = ProjectContext::default();
         for (key, values) in self.properties {
@@ -174,6 +180,7 @@ impl ProjectSettings {
             }
         }
         context.broken_tree_warnings = self.broken_tree_warnings.into_iter().collect();
+        context.module_deps = self.module_deps;
         context
     }
 }

@@ -513,6 +513,11 @@ fn load_project_sources(
             }
         }
     }
+    if !broken_sources.is_empty() {
+        settings.set_module_deps(crate::external::collect_workspace_module_deps(
+            project, root, task,
+        )?);
+    }
     Ok(ProjectSources {
         classes,
         settings,
@@ -874,8 +879,10 @@ fn scan_with_task(
         }
     } else {
         let mut selected_files: std::collections::BTreeSet<&str> = BTreeSet::new();
+        let mut selected_controller_files: std::collections::BTreeSet<&str> = BTreeSet::new();
         for ep in &export.endpoints {
             selected_files.insert(ep.file.as_str());
+            selected_controller_files.insert(ep.file.as_str());
             if let Some(decl) = ep.declaration_file.as_deref() {
                 selected_files.insert(decl);
             }
@@ -890,6 +897,7 @@ fn scan_with_task(
                 &msg,
                 &scope,
                 &selected_files,
+                &selected_controller_files,
                 &selected_modules,
             ) && seen_warnings.insert(msg.clone())
             {
@@ -2252,8 +2260,10 @@ pub fn filter_export(mut export: Export, ids: &[String]) -> Result<Export, Error
     export.document["paths"] = openapi::merged_paths(&endpoints);
     prune_unreferenced_schemas(&mut export.document, &endpoints);
     let mut selected_files: BTreeSet<&str> = BTreeSet::new();
+    let mut selected_controller_files: BTreeSet<&str> = BTreeSet::new();
     for ep in &endpoints {
         selected_files.insert(ep.file.as_str());
+        selected_controller_files.insert(ep.file.as_str());
         if let Some(decl) = ep.declaration_file.as_deref() {
             selected_files.insert(decl);
         }
@@ -2270,7 +2280,12 @@ pub fn filter_export(mut export: Export, ids: &[String]) -> Result<Export, Error
         .into_iter()
         .filter(|msg| {
             !scoped_warnings.contains(msg)
-                && warning_applies_to_selection(msg, &selected_files, &selected_modules)
+                && warning_applies_to_selection(
+                    msg,
+                    &selected_files,
+                    &selected_controller_files,
+                    &selected_modules,
+                )
         })
         .collect();
     for ep in &endpoints {
@@ -2323,9 +2338,16 @@ fn warning_rule_module(msg: &str) -> Option<&str> {
 fn rule_dir_applies_to_selection(
     dir: &str,
     selected_files: &std::collections::BTreeSet<&str>,
+    selected_controller_files: &std::collections::BTreeSet<&str>,
     selected_modules: &std::collections::BTreeSet<&str>,
+    is_prefix_rule: bool,
 ) -> bool {
-    selected_files
+    let files = if is_prefix_rule {
+        selected_controller_files
+    } else {
+        selected_files
+    };
+    files
         .iter()
         .any(|file| crate::schema::path_in_dir(file, dir))
         || selected_modules
@@ -2336,13 +2358,20 @@ fn rule_dir_applies_to_selection(
 fn warning_applies_to_selection(
     msg: &str,
     selected_files: &std::collections::BTreeSet<&str>,
+    selected_controller_files: &std::collections::BTreeSet<&str>,
     selected_modules: &std::collections::BTreeSet<&str>,
 ) -> bool {
     if let Some(file) = warning_file(msg) {
         return selected_files.contains(file);
     }
     if let Some(dir) = warning_rule_module(msg) {
-        return rule_dir_applies_to_selection(dir, selected_files, selected_modules);
+        return rule_dir_applies_to_selection(
+            dir,
+            selected_files,
+            selected_controller_files,
+            selected_modules,
+            msg.contains("class.prefix.path"),
+        );
     }
     true
 }
@@ -2351,14 +2380,20 @@ fn warning_applies_to_scope_or_selection(
     msg: &str,
     scope: &Scope,
     selected_files: &std::collections::BTreeSet<&str>,
+    selected_controller_files: &std::collections::BTreeSet<&str>,
     selected_modules: &std::collections::BTreeSet<&str>,
 ) -> bool {
     if let Some(file) = warning_file(msg) {
         return selected_files.contains(file) || scope.matches_path(file);
     }
     if let Some(dir) = warning_rule_module(msg) {
-        return rule_dir_applies_to_selection(dir, selected_files, selected_modules)
-            || scope.matches_rule_dir(dir);
+        return rule_dir_applies_to_selection(
+            dir,
+            selected_files,
+            selected_controller_files,
+            selected_modules,
+            msg.contains("class.prefix.path"),
+        ) || scope.matches_rule_dir(dir);
     }
     true
 }
@@ -5184,5 +5219,296 @@ public class SubController extends Base<String> {
             spec["components"]["schemas"][inherited_name]["properties"]["code"].is_object(),
             "inherited member class Base.T should expand code property: {spec}"
         );
+    }
+
+    #[test]
+    fn external_class_veto_respects_workspace_module_dependencies() {
+        let h = openidea_plugin::mock::MockHost::install().with_capabilities(&[
+            "project.read",
+            "editor.read",
+            "storage",
+        ]);
+        h.add_file(
+            "pom.xml",
+            "<project><modelVersion>4.0.0</modelVersion><groupId>com.acme</groupId><artifactId>root</artifactId><version>1.0.0</version></project>\n",
+        );
+        h.add_file(
+            "module-b/pom.xml",
+            "<project><parent><groupId>com.acme</groupId><artifactId>root</artifactId><version>1.0.0</version></parent><artifactId>module-b</artifactId></project>\n",
+        );
+        h.add_file(
+            "module-c/pom.xml",
+            "<project><parent><groupId>com.acme</groupId><artifactId>root</artifactId><version>1.0.0</version></parent><artifactId>module-c</artifactId><dependencies><dependency><groupId>${project.groupId}</groupId><artifactId>module-b</artifactId><version>1.0.0</version></dependency></dependencies></project>\n",
+        );
+        h.add_file(
+            "module-d/build.gradle.kts",
+            "dependencies {\n    implementation(project(\":module-b\"))\n}\n",
+        );
+        let inv = h.invocation();
+        let proj = project(&inv).unwrap();
+        let root = proj.root().unwrap();
+        let module_deps =
+            crate::external::collect_workspace_module_deps(&proj, &root, None).unwrap();
+        assert!(
+            module_deps
+                .get("module-c")
+                .is_some_and(|d| d.contains("module-b")),
+            "Maven module-c should depend on module-b: {module_deps:?}"
+        );
+        assert!(
+            module_deps
+                .get("module-d")
+                .is_some_and(|d| d.contains("module-b")),
+            "Gradle module-d should depend on module-b: {module_deps:?}"
+        );
+        assert!(
+            !module_deps.contains_key("module-a"),
+            "independent module-a should have no deps: {module_deps:?}"
+        );
+
+        let mut ext_dto = source::parse(
+            "external/dto/UserDto.java",
+            "package dto;\npublic class UserDto { public String id; }\n",
+        )
+        .pop()
+        .unwrap();
+        ext_dto.is_external = true;
+
+        let broken_b = source::broken_source_summary(
+            "module-b/src/main/java/dto/UserDto.java",
+            "package dto;\npublic class UserDto { public String broken;",
+            "源码语法未完成：第 2 行 { 未闭合（module-b/src/main/java/dto/UserDto.java），请完成源码编辑后重新扫描".into(),
+        );
+
+        let ctrl_a_explicit = source::parse(
+            "module-a/src/main/java/api/AExplicitController.java",
+            "package api;\nimport dto.UserDto;\n@RestController\n@RequestMapping(\"/a-exp\")\npublic class AExplicitController {\n    @GetMapping(\"/u\") public UserDto u() { return null; }\n}\n",
+        )
+        .pop()
+        .unwrap();
+        let ctrl_a_wild = source::parse(
+            "module-a/src/main/java/api/AWildController.java",
+            "package api;\nimport dto.*;\n@RestController\n@RequestMapping(\"/a-wild\")\npublic class AWildController {\n    @GetMapping(\"/u\") public UserDto u() { return null; }\n}\n",
+        )
+        .pop()
+        .unwrap();
+        let ctrl_b = source::parse(
+            "module-b/src/main/java/api/BController.java",
+            "package api;\nimport dto.UserDto;\n@RestController\n@RequestMapping(\"/b\")\npublic class BController {\n    @GetMapping(\"/u\") public UserDto u() { return null; }\n}\n",
+        )
+        .pop()
+        .unwrap();
+        let ctrl_c = source::parse(
+            "module-c/src/main/java/api/CController.java",
+            "package api;\nimport dto.UserDto;\n@RestController\n@RequestMapping(\"/c\")\npublic class CController {\n    @GetMapping(\"/u\") public UserDto u() { return null; }\n}\n",
+        )
+        .pop()
+        .unwrap();
+        let ctrl_d = source::parse(
+            "module-d/src/main/java/api/DController.java",
+            "package api;\nimport dto.*;\n@RestController\n@RequestMapping(\"/d\")\npublic class DController {\n    @GetMapping(\"/u\") public UserDto u() { return null; }\n}\n",
+        )
+        .pop()
+        .unwrap();
+
+        let ctx = crate::project::ProjectContext {
+            module_deps,
+            ..Default::default()
+        };
+        let export = openapi::generate_with_diagnostics(
+            &[
+                ext_dto,
+                ctrl_a_explicit,
+                ctrl_a_wild,
+                ctrl_b,
+                ctrl_c,
+                ctrl_d,
+            ],
+            &Scope::default(),
+            "API",
+            &ctx,
+            &[broken_b],
+            &[],
+        );
+
+        let ep_for = |file: &str| export.endpoints.iter().find(|ep| ep.file == file).unwrap();
+        assert!(
+            ep_for("module-a/src/main/java/api/AExplicitController.java")
+                .warnings
+                .is_empty(),
+            "{:?}",
+            ep_for("module-a/src/main/java/api/AExplicitController.java").warnings
+        );
+        assert!(
+            ep_for("module-a/src/main/java/api/AWildController.java")
+                .warnings
+                .is_empty(),
+            "{:?}",
+            ep_for("module-a/src/main/java/api/AWildController.java").warnings
+        );
+        for dep_ctrl in [
+            "module-b/src/main/java/api/BController.java",
+            "module-c/src/main/java/api/CController.java",
+            "module-d/src/main/java/api/DController.java",
+        ] {
+            assert!(
+                ep_for(dep_ctrl)
+                    .warnings
+                    .iter()
+                    .any(|w| w.contains("module-b/src/main/java/dto/UserDto.java")),
+                "{dep_ctrl} should be vetoed by module-b broken UserDto: {:?}",
+                ep_for(dep_ctrl).warnings
+            );
+        }
+    }
+
+    #[test]
+    fn broken_kotlin_function_local_class_does_not_shadow_wildcard_import() {
+        let h = openidea_plugin::mock::MockHost::install().with_capabilities(&[
+            "project.read",
+            "editor.read",
+            "storage",
+        ]);
+        h.add_file(
+            "src/api/Helpers.kt",
+            "package api\nfun helper() {\n    class UserDto(val id: String)\n}\nfun broken(\n",
+        );
+        h.add_file(
+            "src/api/OuterHelper.kt",
+            "package api\nclass OuterHelper {\n    fun ok() {\n        class UserDto(val id: String)\n    }\n    fun broken(\n",
+        );
+        h.add_file(
+            "src/model/UserDto.java",
+            "package model;\npublic class UserDto { public String name; }\n",
+        );
+        h.add_file(
+            "src/api/ApiController.java",
+            "package api;\nimport model.*;\n@RestController\n@RequestMapping(\"/api\")\npublic class ApiController {\n    @GetMapping(\"/user\") public UserDto user() { return null; }\n}\n",
+        );
+        host::storage::set(
+            "config:/project",
+            &serde_json::to_string(&Config {
+                project_id: "123".into(),
+                ..Default::default()
+            })
+            .unwrap(),
+        )
+        .unwrap();
+
+        let export = scan(&h.invocation(), "project").unwrap();
+        let op_id = export
+            .endpoints
+            .iter()
+            .find(|ep| ep.file == "src/api/ApiController.java")
+            .unwrap()
+            .operation["operationId"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        let filtered = filter_export(export, &[op_id]).unwrap();
+        assert!(filtered.warnings.is_empty(), "{:?}", filtered.warnings);
+        assert!(
+            filtered.document["components"]["schemas"]["UserDto"]["properties"]["name"].is_object(),
+            "wildcard imported model.UserDto should expand name: {}",
+            filtered.document
+        );
+        prepare_upload_confirmation(&h.invocation(), &filtered)
+            .expect("ApiController filter_export should pass");
+
+        h.select_paths(&["src/api/ApiController.java"]);
+        let selected = scan(&h.invocation(), "selection").unwrap();
+        assert!(selected.warnings.is_empty(), "{:?}", selected.warnings);
+        prepare_upload_confirmation(&h.invocation(), &selected)
+            .expect("ApiController selection scan should pass");
+    }
+
+    #[test]
+    fn ancestor_module_upload_prefix_warning_is_excluded_from_subclass_endpoint() {
+        let h = openidea_plugin::mock::MockHost::install().with_capabilities(&[
+            "project.read",
+            "editor.read",
+            "storage",
+        ]);
+        h.add_file(
+            "common/.apifox-helper.properties",
+            "class.prefix.path=groovy:it\n",
+        );
+        h.add_file(
+            "common/src/main/java/base/BaseController.java",
+            "package base;\nimport org.springframework.web.bind.annotation.*;\npublic class BaseController {\n    @GetMapping(\"/inherited\") public String inherited() { return \"ok\"; }\n}\n",
+        );
+        h.add_file(
+            "service/.apifox-helper.properties",
+            "class.prefix.path=/svc\n",
+        );
+        h.add_file(
+            "service/src/main/java/web/ServiceController.java",
+            "package web;\nimport base.BaseController;\nimport org.springframework.web.bind.annotation.*;\n@RestController\n@RequestMapping(\"/items\")\npublic class ServiceController extends BaseController {\n    @GetMapping(\"/own\") public String own() { return \"ok\"; }\n}\n",
+        );
+        h.add_file(
+            "common-rules/.apifox-helper.properties",
+            "method.ignore=badExpr\n",
+        );
+        h.add_file(
+            "common-rules/src/main/java/base2/Base2Controller.java",
+            "package base2;\nimport org.springframework.web.bind.annotation.*;\npublic class Base2Controller {\n    @GetMapping(\"/inherited2\") public String inherited2() { return \"ok\"; }\n}\n",
+        );
+        h.add_file(
+            "service2/src/main/java/web2/Service2Controller.java",
+            "package web2;\nimport base2.Base2Controller;\nimport org.springframework.web.bind.annotation.*;\n@RestController\n@RequestMapping(\"/items2\")\npublic class Service2Controller extends Base2Controller {\n    @GetMapping(\"/own2\") public String own2() { return \"ok\"; }\n}\n",
+        );
+        host::storage::set(
+            "config:/project",
+            &serde_json::to_string(&Config {
+                project_id: "123".into(),
+                ..Default::default()
+            })
+            .unwrap(),
+        )
+        .unwrap();
+
+        let export = scan(&h.invocation(), "project").unwrap();
+        let svc_ids: Vec<String> = export
+            .endpoints
+            .iter()
+            .filter(|ep| ep.file == "service/src/main/java/web/ServiceController.java")
+            .map(|ep| ep.operation["operationId"].as_str().unwrap().to_owned())
+            .collect();
+        assert_eq!(svc_ids.len(), 2);
+        let svc_filtered = filter_export(export.clone(), &svc_ids).unwrap();
+        assert!(
+            svc_filtered.warnings.is_empty(),
+            "ServiceController should not inherit common class.prefix.path warning: {:?}",
+            svc_filtered.warnings
+        );
+        prepare_upload_confirmation(&h.invocation(), &svc_filtered)
+            .expect("ServiceController filter_export should pass");
+
+        h.select_paths(&["service/src/main/java/web/ServiceController.java"]);
+        let svc_selected = scan(&h.invocation(), "selection").unwrap();
+        assert!(
+            svc_selected.warnings.is_empty(),
+            "{:?}",
+            svc_selected.warnings
+        );
+        prepare_upload_confirmation(&h.invocation(), &svc_selected)
+            .expect("ServiceController selection scan should pass");
+
+        let svc2_ids: Vec<String> = export
+            .endpoints
+            .iter()
+            .filter(|ep| ep.file == "service2/src/main/java/web2/Service2Controller.java")
+            .map(|ep| ep.operation["operationId"].as_str().unwrap().to_owned())
+            .collect();
+        let svc2_filtered = filter_export(export, &svc2_ids).unwrap();
+        assert!(
+            svc2_filtered
+                .warnings
+                .iter()
+                .any(|w| w.contains("common-rules/.apifox-helper.properties")),
+            "Service2Controller should retain common-rules method.ignore warning: {:?}",
+            svc2_filtered.warnings
+        );
+        assert!(prepare_upload_confirmation(&h.invocation(), &svc2_filtered).is_err());
     }
 }

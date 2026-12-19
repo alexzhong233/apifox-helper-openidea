@@ -1963,12 +1963,15 @@ pub fn broken_source_summary(path: &str, source: &str, warning: String) -> Broke
         i += 1;
     }
 
+    enum BlockKind {
+        Type(String),
+        NonType { closed: bool },
+    }
     let mut simple_names = BTreeSet::new();
     let mut qualified_names = BTreeSet::new();
     let mut hint_qualified_names = BTreeSet::new();
     let mut recovery_qualified_names = BTreeSet::new();
-    let mut depth = 0usize;
-    let mut enclosing: Vec<(String, usize)> = Vec::new();
+    let mut blocks: Vec<BlockKind> = Vec::new();
     let mut pending_type: Option<String> = None;
     let mut saw_kotlin_top_level_non_type = false;
     let mut idx = 0;
@@ -1981,43 +1984,93 @@ pub fn broken_source_summary(path: &str, source: &str, warning: String) -> Broke
                 let next = t(&ts, idx + 1);
                 if is_type_decl_name(next, kotlin) {
                     let unescaped = next.replace('`', "");
-                    if enclosing.is_empty() {
-                        simple_names.insert(next.to_string());
-                        if unescaped != next {
-                            simple_names.insert(unescaped.clone());
-                        }
-                    }
-                    for start in 0..=enclosing.len() {
-                        let mut parts: Vec<&str> =
-                            enclosing[start..].iter().map(|(n, _)| n.as_str()).collect();
-                        parts.push(next);
-                        let nested = parts.join(".");
-                        let target_qualified = if start == 0 {
-                            if nested != next {
-                                simple_names.insert(nested.clone());
-                            }
-                            &mut qualified_names
-                        } else {
-                            &mut recovery_qualified_names
-                        };
-                        if package.is_empty() {
-                            target_qualified.insert(nested.clone());
-                        } else {
-                            target_qualified.insert(format!("{package}.{nested}"));
-                        }
-                        if nested.contains('`') {
-                            let nested_unescaped = nested.replace('`', "");
-                            if start == 0 && nested_unescaped != unescaped {
-                                simple_names.insert(nested_unescaped.clone());
-                            }
+                    let has_closed_non_type = blocks
+                        .iter()
+                        .any(|b| matches!(b, BlockKind::NonType { closed: true }));
+                    let has_unclosed_non_type = blocks
+                        .iter()
+                        .any(|b| matches!(b, BlockKind::NonType { closed: false }));
+                    if has_closed_non_type {
+                        // Completed function-local types cannot be referenced from outside.
+                    } else if has_unclosed_non_type {
+                        let last_non_type = blocks
+                            .iter()
+                            .rposition(|b| matches!(b, BlockKind::NonType { .. }))
+                            .map(|p| p + 1)
+                            .unwrap_or(0);
+                        let local_enclosing: Vec<&str> = blocks[last_non_type..]
+                            .iter()
+                            .filter_map(|b| match b {
+                                BlockKind::Type(n) => Some(n.as_str()),
+                                BlockKind::NonType { .. } => None,
+                            })
+                            .collect();
+                        for start in 0..=local_enclosing.len() {
+                            let mut parts: Vec<&str> = local_enclosing[start..].to_vec();
+                            parts.push(next);
+                            let nested = parts.join(".");
                             if package.is_empty() {
-                                target_qualified.insert(nested_unescaped);
+                                recovery_qualified_names.insert(nested.clone());
                             } else {
-                                target_qualified.insert(format!("{package}.{nested_unescaped}"));
+                                recovery_qualified_names.insert(format!("{package}.{nested}"));
+                            }
+                            if nested.contains('`') {
+                                let nested_unescaped = nested.replace('`', "");
+                                if package.is_empty() {
+                                    recovery_qualified_names.insert(nested_unescaped);
+                                } else {
+                                    recovery_qualified_names
+                                        .insert(format!("{package}.{nested_unescaped}"));
+                                }
                             }
                         }
+                        pending_type = Some(next.to_string());
+                    } else {
+                        let enclosing: Vec<&str> = blocks
+                            .iter()
+                            .filter_map(|b| match b {
+                                BlockKind::Type(n) => Some(n.as_str()),
+                                BlockKind::NonType { .. } => None,
+                            })
+                            .collect();
+                        if enclosing.is_empty() {
+                            simple_names.insert(next.to_string());
+                            if unescaped != next {
+                                simple_names.insert(unescaped.clone());
+                            }
+                        }
+                        for start in 0..=enclosing.len() {
+                            let mut parts: Vec<&str> = enclosing[start..].to_vec();
+                            parts.push(next);
+                            let nested = parts.join(".");
+                            let target_qualified = if start == 0 {
+                                if nested != next {
+                                    simple_names.insert(nested.clone());
+                                }
+                                &mut qualified_names
+                            } else {
+                                &mut recovery_qualified_names
+                            };
+                            if package.is_empty() {
+                                target_qualified.insert(nested.clone());
+                            } else {
+                                target_qualified.insert(format!("{package}.{nested}"));
+                            }
+                            if nested.contains('`') {
+                                let nested_unescaped = nested.replace('`', "");
+                                if start == 0 && nested_unescaped != unescaped {
+                                    simple_names.insert(nested_unescaped.clone());
+                                }
+                                if package.is_empty() {
+                                    target_qualified.insert(nested_unescaped);
+                                } else {
+                                    target_qualified
+                                        .insert(format!("{package}.{nested_unescaped}"));
+                                }
+                            }
+                        }
+                        pending_type = Some(next.to_string());
                     }
-                    pending_type = Some(next.to_string());
                 }
             }
             "(" | "[" if pending_type.is_some() => {
@@ -2029,23 +2082,20 @@ pub fn broken_source_summary(path: &str, source: &str, warning: String) -> Broke
                 pending_type = None;
             }
             "{" => {
-                depth += 1;
                 if let Some(name) = pending_type.take() {
-                    enclosing.push((name, depth));
+                    blocks.push(BlockKind::Type(name));
+                } else {
+                    blocks.push(BlockKind::NonType {
+                        closed: paired(&ts, idx) < ts.len(),
+                    });
                 }
             }
             "}" => {
-                while enclosing.last().is_some_and(|(_, d)| *d >= depth) {
-                    enclosing.pop();
-                }
-                depth = depth.saturating_sub(1);
+                blocks.pop();
                 pending_type = None;
             }
             ";" | "fun" | "val" | "var" | "import" | "package" | "typealias" => {
-                if kotlin
-                    && depth == 0
-                    && enclosing.is_empty()
-                    && matches!(tok, "fun" | "val" | "var" | "typealias")
+                if kotlin && blocks.is_empty() && matches!(tok, "fun" | "val" | "var" | "typealias")
                 {
                     saw_kotlin_top_level_non_type = true;
                 }

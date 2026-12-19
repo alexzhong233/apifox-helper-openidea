@@ -635,6 +635,11 @@ fn parse_pom(xml: &str) -> PomData {
             .entry("project.groupId".into())
             .or_insert_with(|| g.clone());
     }
+    if let Some((g, _, _)) = &data.parent {
+        data.properties
+            .entry("project.parent.groupId".into())
+            .or_insert_with(|| g.clone());
+    }
     let self_group = data.properties.get("project.groupId").cloned();
     if let (Some(sg), Some(sa)) = (self_group, extract_tag(&top_only, "artifactId"))
         && !sa.contains('<')
@@ -946,6 +951,417 @@ fn resolve_effective_pom(
         effective_managed,
         own_managed,
     }
+}
+
+pub fn collect_workspace_module_deps(
+    project: &host::Project,
+    root: &str,
+    task: Option<&host::Task>,
+) -> Result<BTreeMap<String, BTreeSet<String>>, Error> {
+    check_cancelled(task)?;
+    let mut direct: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+
+    // 1. Maven workspace module dependencies
+    let mut pom_paths = BTreeSet::new();
+    if let Ok(files) = project.find_files("**/pom.xml", MAX_POM_FILES) {
+        for path in files {
+            let rel = rel_workspace_path(root, &path);
+            if !source::ignored_path(&rel) {
+                pom_paths.insert(rel);
+            }
+        }
+    }
+    if project.exists("pom.xml")? {
+        pom_paths.insert("pom.xml".to_string());
+    }
+    struct WsPom {
+        module_path: String,
+        data: PomData,
+    }
+    let mut poms = Vec::new();
+    for rel in pom_paths {
+        check_cancelled(task)?;
+        if let Ok(text) = project.read_file(&rel) {
+            let module_path = rel.strip_suffix("/pom.xml").unwrap_or("").to_string();
+            poms.push(WsPom {
+                module_path,
+                data: parse_pom(&text),
+            });
+        }
+    }
+    let mut workspace_by_coord: HashMap<(String, String), usize> = HashMap::new();
+    for (idx, pom) in poms.iter().enumerate() {
+        if let Some(coord) = &pom.data.self_coord {
+            workspace_by_coord.entry(coord.clone()).or_insert(idx);
+        }
+    }
+    for idx in 0..poms.len() {
+        let mut chain = Vec::new();
+        let mut seen = HashSet::new();
+        let mut cur = Some(idx);
+        for _ in 0..8 {
+            let Some(i) = cur else {
+                break;
+            };
+            if !seen.insert(i) {
+                break;
+            }
+            chain.push(i);
+            cur =
+                poms[i].data.parent.as_ref().and_then(|(pg, pa, _)| {
+                    workspace_by_coord.get(&(pg.clone(), pa.clone())).copied()
+                });
+        }
+        let mut props = BTreeMap::new();
+        for &c_idx in chain.iter().rev() {
+            for (k, v) in &poms[c_idx].data.properties {
+                props.insert(k.clone(), v.clone());
+            }
+        }
+        let from_mod = &poms[idx].module_path;
+        for &c_idx in &chain {
+            for (g, a, _) in &poms[c_idx].data.deps {
+                let g_res = interpolate_props(g, &props);
+                let a_res = interpolate_props(a, &props);
+                if let Some(&target_idx) = workspace_by_coord.get(&(g_res, a_res))
+                    && target_idx != idx
+                {
+                    let to_mod = &poms[target_idx].module_path;
+                    if to_mod != from_mod {
+                        direct
+                            .entry(from_mod.clone())
+                            .or_default()
+                            .insert(to_mod.clone());
+                    }
+                }
+            }
+        }
+    }
+
+    // 2. Gradle workspace module dependencies
+    let mut project_dirs: HashMap<String, String> = HashMap::new();
+    for settings_file in ["settings.gradle.kts", "settings.gradle"] {
+        if project.exists(settings_file)?
+            && let Ok(text) = project.read_file(settings_file)
+        {
+            parse_gradle_settings_project_dirs(&strip_gradle_comments(&text), &mut project_dirs);
+        }
+    }
+    let mut gradle_paths = BTreeSet::new();
+    for glob in ["**/build.gradle", "**/build.gradle.kts"] {
+        if let Ok(files) = project.find_files(glob, 100) {
+            for path in files {
+                let rel = rel_workspace_path(root, &path);
+                if !source::ignored_path(&rel) {
+                    gradle_paths.insert(rel);
+                }
+            }
+        }
+    }
+    for root_gradle in ["build.gradle.kts", "build.gradle"] {
+        if project.exists(root_gradle)? {
+            gradle_paths.insert(root_gradle.to_string());
+        }
+    }
+    let mut gradle_builds = Vec::new();
+    let mut known_gradle_modules = BTreeSet::new();
+    for rel in gradle_paths {
+        check_cancelled(task)?;
+        if let Ok(text) = project.read_file(&rel) {
+            let module_path = rel
+                .strip_suffix("/build.gradle.kts")
+                .or_else(|| rel.strip_suffix("/build.gradle"))
+                .unwrap_or("")
+                .to_string();
+            known_gradle_modules.insert(module_path.clone());
+            gradle_builds.push((module_path, strip_gradle_comments(&text)));
+        }
+    }
+    for (from_mod, cleaned) in &gradle_builds {
+        for target in extract_gradle_project_refs(cleaned, &project_dirs, &known_gradle_modules) {
+            if &target != from_mod {
+                direct.entry(from_mod.clone()).or_default().insert(target);
+            }
+        }
+    }
+
+    // 3. Transitive closure (excluding self-edges)
+    let mut closed = BTreeMap::new();
+    for start in direct.keys() {
+        let mut visited = BTreeSet::new();
+        let mut stack: Vec<String> = direct
+            .get(start)
+            .into_iter()
+            .flatten()
+            .filter(|m| *m != start)
+            .cloned()
+            .collect();
+        while let Some(next) = stack.pop() {
+            if &next != start
+                && visited.insert(next.clone())
+                && let Some(neighbors) = direct.get(&next)
+            {
+                for n in neighbors {
+                    if n != start && !visited.contains(n) {
+                        stack.push(n.clone());
+                    }
+                }
+            }
+        }
+        if !visited.is_empty() {
+            closed.insert(start.clone(), visited);
+        }
+    }
+    Ok(closed)
+}
+
+fn rel_workspace_path(root: &str, path: &str) -> String {
+    let root = root.trim_end_matches(['/', '\\']);
+    let stripped = if !root.is_empty() && path.starts_with(root) {
+        &path[root.len()..]
+    } else {
+        path
+    };
+    stripped.trim_start_matches(['/', '\\']).to_string()
+}
+
+fn strip_gradle_comments(text: &str) -> String {
+    let bytes = text.as_bytes();
+    let mut out = String::with_capacity(text.len());
+    let mut i = 0;
+    let mut quote: Option<u8> = None;
+    while i < bytes.len() {
+        if let Some(q) = quote {
+            if bytes[i] == b'\\' && i + 1 < bytes.len() {
+                out.push(bytes[i] as char);
+                out.push(bytes[i + 1] as char);
+                i += 2;
+                continue;
+            }
+            if bytes[i] == q {
+                quote = None;
+            }
+            out.push(bytes[i] as char);
+            i += 1;
+            continue;
+        }
+        if bytes[i] == b'"' || bytes[i] == b'\'' {
+            quote = Some(bytes[i]);
+            out.push(bytes[i] as char);
+            i += 1;
+            continue;
+        }
+        if i + 1 < bytes.len() && bytes[i] == b'/' && bytes[i + 1] == b'/' {
+            while i < bytes.len() && bytes[i] != b'\n' {
+                i += 1;
+            }
+            continue;
+        }
+        if i + 1 < bytes.len() && bytes[i] == b'/' && bytes[i + 1] == b'*' {
+            i += 2;
+            while i + 1 < bytes.len() && !(bytes[i] == b'*' && bytes[i + 1] == b'/') {
+                if bytes[i] == b'\n' {
+                    out.push('\n');
+                }
+                i += 1;
+            }
+            i = (i + 2).min(bytes.len());
+            continue;
+        }
+        let ch = text[i..].chars().next().unwrap();
+        out.push(ch);
+        i += ch.len_utf8();
+    }
+    out
+}
+
+fn read_quoted_literal(s: &str) -> Option<(String, &str)> {
+    let s = s.trim_start();
+    let q = s.chars().next().filter(|&c| c == '"' || c == '\'')?;
+    let rest = &s[1..];
+    let end = rest.find(q)?;
+    Some((rest[..end].to_string(), &rest[end + 1..]))
+}
+
+fn normalize_gradle_project_path(raw: &str) -> String {
+    raw.trim()
+        .trim_start_matches(':')
+        .replace(':', "/")
+        .trim_matches('/')
+        .to_string()
+}
+
+fn parse_gradle_settings_project_dirs(cleaned: &str, out: &mut HashMap<String, String>) {
+    let mut rest = cleaned;
+    while let Some(pos) = rest.find("project") {
+        let before = pos
+            .checked_sub(1)
+            .and_then(|idx| rest.as_bytes().get(idx).copied());
+        if before.is_some_and(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'.') {
+            rest = &rest[pos + "project".len()..];
+            continue;
+        }
+        let after = rest[pos + "project".len()..].trim_start();
+        let Some(after_paren) = after.strip_prefix('(') else {
+            rest = &rest[pos + "project".len()..];
+            continue;
+        };
+        let Some((proj_spec, after_lit)) = read_quoted_literal(after_paren) else {
+            rest = &rest[pos + "project".len()..];
+            continue;
+        };
+        let after_close = after_lit.trim_start().strip_prefix(')');
+        let Some(after_dot) = after_close.and_then(|s| s.trim_start().strip_prefix(".projectDir"))
+        else {
+            rest = &rest[pos + "project".len()..];
+            continue;
+        };
+        let Some(after_eq) = after_dot.trim_start().strip_prefix('=') else {
+            rest = &rest[pos + "project".len()..];
+            continue;
+        };
+        let rhs = after_eq.trim_start();
+        if let Some(in_file) = rhs
+            .strip_prefix("file(")
+            .or_else(|| rhs.strip_prefix("File("))
+        {
+            // Handle file("dir") or File(rootDir, "dir") by taking the last quoted literal inside (...)
+            let mut dir_lit = None;
+            let mut scan = in_file;
+            while let Some(q_idx) = scan.find(['"', '\'']) {
+                if let Some((lit, tail)) = read_quoted_literal(&scan[q_idx..]) {
+                    dir_lit = Some(lit);
+                    scan = tail;
+                } else {
+                    break;
+                }
+            }
+            if let Some(dir) = dir_lit {
+                let norm = dir
+                    .trim()
+                    .trim_start_matches("./")
+                    .trim_matches('/')
+                    .to_string();
+                let key = normalize_gradle_project_path(&proj_spec);
+                out.insert(key, norm);
+            }
+        }
+        rest = after_eq;
+    }
+}
+
+fn camel_to_delimited(s: &str, delim: char) -> String {
+    let mut out = String::with_capacity(s.len() + 4);
+    for (i, ch) in s.chars().enumerate() {
+        if ch.is_ascii_uppercase() {
+            if i > 0 {
+                out.push(delim);
+            }
+            out.push(ch.to_ascii_lowercase());
+        } else {
+            out.push(ch);
+        }
+    }
+    out
+}
+
+fn extract_gradle_project_refs(
+    cleaned: &str,
+    project_dirs: &HashMap<String, String>,
+    known_gradle_modules: &BTreeSet<String>,
+) -> BTreeSet<String> {
+    let mut refs = BTreeSet::new();
+
+    // 1. project(":a:b") / project(':a:b') / project(path = ":a:b") / project(path: ':a:b')
+    let mut rest = cleaned;
+    while let Some(pos) = rest.find("project") {
+        let before = pos
+            .checked_sub(1)
+            .and_then(|idx| rest.as_bytes().get(idx).copied());
+        if before.is_some_and(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'.') {
+            rest = &rest[pos + "project".len()..];
+            continue;
+        }
+        let after = rest[pos + "project".len()..].trim_start();
+        let Some(after_paren) = after.strip_prefix('(') else {
+            rest = &rest[pos + "project".len()..];
+            continue;
+        };
+        let mut inner = after_paren.trim_start();
+        if let Some(after_path) = inner.strip_prefix("path") {
+            let trimmed = after_path.trim_start();
+            if let Some(after_sep) = trimmed
+                .strip_prefix('=')
+                .or_else(|| trimmed.strip_prefix(':'))
+            {
+                inner = after_sep.trim_start();
+            }
+        }
+        if let Some((proj_spec, _)) = read_quoted_literal(inner) {
+            let key = normalize_gradle_project_path(&proj_spec);
+            let resolved = project_dirs.get(&key).cloned().unwrap_or(key);
+            refs.insert(resolved);
+        }
+        rest = after_paren;
+    }
+
+    // 2. Type-safe project accessors: projects.foo.bar
+    let mut acc_rest = cleaned;
+    while let Some(pos) = acc_rest.find("projects.") {
+        let before = pos
+            .checked_sub(1)
+            .and_then(|idx| acc_rest.as_bytes().get(idx).copied());
+        if before.is_some_and(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'.') {
+            acc_rest = &acc_rest[pos + "projects.".len()..];
+            continue;
+        }
+        let tail = &acc_rest[pos + "projects.".len()..];
+        let mut segments = Vec::new();
+        let mut seg_rest = tail;
+        loop {
+            let end = seg_rest
+                .find(|c: char| !c.is_ascii_alphanumeric() && c != '_')
+                .unwrap_or(seg_rest.len());
+            if end == 0 {
+                break;
+            }
+            segments.push(&seg_rest[..end]);
+            seg_rest = &seg_rest[end..];
+            if let Some(next) = seg_rest.strip_prefix('.') {
+                seg_rest = next;
+            } else {
+                break;
+            }
+        }
+        if !segments.is_empty() {
+            for len in (1..=segments.len()).rev() {
+                let slice = &segments[..len];
+                let candidates = [
+                    slice.join("/"),
+                    slice
+                        .iter()
+                        .map(|s| camel_to_delimited(s, '-'))
+                        .collect::<Vec<_>>()
+                        .join("/"),
+                    slice
+                        .iter()
+                        .map(|s| camel_to_delimited(s, '_'))
+                        .collect::<Vec<_>>()
+                        .join("/"),
+                ];
+                if let Some(matched) = candidates.into_iter().find(|cand| {
+                    project_dirs.contains_key(cand) || known_gradle_modules.contains(cand)
+                }) {
+                    let resolved = project_dirs.get(&matched).cloned().unwrap_or(matched);
+                    refs.insert(resolved);
+                    break;
+                }
+            }
+        }
+        acc_rest = tail;
+    }
+
+    refs
 }
 
 fn collect_project_deps(

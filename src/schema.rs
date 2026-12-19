@@ -258,6 +258,7 @@ pub(crate) struct ClassIndex<'a> {
     by_qualified: HashMap<String, Vec<usize>>,
     by_simple: HashMap<&'a str, Vec<usize>>,
     broken_sources: &'a [source::BrokenSource],
+    module_deps: BTreeMap<String, BTreeSet<String>>,
 }
 
 impl<'a> ClassIndex<'a> {
@@ -268,6 +269,14 @@ impl<'a> ClassIndex<'a> {
     pub(crate) fn with_broken(
         classes: &'a [Class],
         broken_sources: &'a [source::BrokenSource],
+    ) -> Self {
+        Self::with_broken_and_deps(classes, broken_sources, BTreeMap::new())
+    }
+
+    pub(crate) fn with_broken_and_deps(
+        classes: &'a [Class],
+        broken_sources: &'a [source::BrokenSource],
+        module_deps: BTreeMap<String, BTreeSet<String>>,
     ) -> Self {
         let mut qualified = Vec::with_capacity(classes.len());
         let mut by_qualified: HashMap<String, Vec<usize>> = HashMap::with_capacity(classes.len());
@@ -284,6 +293,7 @@ impl<'a> ClassIndex<'a> {
             by_qualified,
             by_simple,
             broken_sources,
+            module_deps,
         }
     }
 
@@ -432,11 +442,44 @@ impl<'a> ClassIndex<'a> {
             .collect()
     }
 
-    fn resolve_found_or_broken(&self, c: &'a Class, ctx: &Class) -> ResolveOutcome<'a> {
+    fn is_relevant_workspace_module_for_external(&self, ctx: &Class, broken_mod: &str) -> bool {
+        if ctx.is_external {
+            return false;
+        }
         let ctx_mod = source_module_path(&ctx.path);
+        broken_mod == ctx_mod
+            || self
+                .module_deps
+                .get(ctx_mod)
+                .is_some_and(|deps| deps.contains(broken_mod))
+    }
+
+    fn broken_for_qualified_in_relevant_modules(
+        &self,
+        qualified: &str,
+        ctx: &Class,
+        allow_inferred: bool,
+    ) -> Vec<String> {
+        if self.broken_sources.is_empty() || qualified.is_empty() {
+            return Vec::new();
+        }
+        let ctx_mod = source_module_path(&ctx.path);
+        self.broken_sources
+            .iter()
+            .filter(|b| {
+                self.is_relevant_workspace_module_for_external(ctx, source_module_path(&b.path))
+                    && self.broken_matches_qualified(b, qualified, allow_inferred, Some(ctx_mod))
+            })
+            .map(|b| b.warning.clone())
+            .collect::<BTreeSet<_>>()
+            .into_iter()
+            .collect()
+    }
+
+    fn resolve_found_or_broken(&self, c: &'a Class, ctx: &Class) -> ResolveOutcome<'a> {
         if c.is_external {
             let qualified = c.qualified();
-            let warnings = self.broken_for_qualified(&qualified, true, Some(ctx_mod));
+            let warnings = self.broken_for_qualified_in_relevant_modules(&qualified, ctx, true);
             if !warnings.is_empty() {
                 return ResolveOutcome::Broken {
                     warnings,
@@ -715,16 +758,24 @@ impl<'a> ClassIndex<'a> {
             buf.push_str(p);
             buf.push('.');
             buf.push_str(name);
-            if self.contains_qualified(&buf)
+            let resolved_in_index = self.get_qualified_for(&buf, ctx);
+            if resolved_in_index.is_some()
                 || (respect_external && external != name && external == buf)
             {
                 wildcard.insert(buf.clone());
             }
             for b in self.broken_sources {
-                if (!self.has_workspace_qualified_in_module(&buf, ctx_mod)
-                    || source_module_path(&b.path) == ctx_mod)
-                    && self.broken_matches_qualified(b, &buf, false, Some(ctx_mod))
-                {
+                let broken_mod = source_module_path(&b.path);
+                let broken_applies = match resolved_in_index {
+                    Some(found) if found.is_external => {
+                        self.is_relevant_workspace_module_for_external(ctx, broken_mod)
+                    }
+                    Some(found) => {
+                        broken_mod == ctx_mod || broken_mod == source_module_path(&found.path)
+                    }
+                    None => true,
+                };
+                if broken_applies && self.broken_matches_qualified(b, &buf, false, Some(ctx_mod)) {
                     broken_wildcard.insert(b.warning.clone());
                     if broken_wildcard_qualified.is_none() {
                         broken_wildcard_qualified = Some(buf.clone());
@@ -959,7 +1010,11 @@ impl<'a> Schemas<'a> {
             op_touched: BTreeSet::new(),
             types: BTreeMap::new(),
             project: project.clone(),
-            index: ClassIndex::with_broken(classes, broken_sources),
+            index: ClassIndex::with_broken_and_deps(
+                classes,
+                broken_sources,
+                project.module_deps.clone(),
+            ),
             rule_warnings,
         }
     }
