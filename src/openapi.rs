@@ -1083,25 +1083,37 @@ struct EffectiveMethod<'a> {
 
 fn substitute_with_type_vars(
     ty: &Type,
+    ctx: &Class,
+    index: &ClassIndex,
     bindings: &BTreeMap<String, Type>,
-    in_scope_params: &BTreeSet<String>,
+    class_params: &BTreeSet<String>,
+    method_params: &BTreeSet<String>,
 ) -> Type {
-    if let Some(subst) = crate::schema::lookup_binding(bindings, &ty.name) {
+    let matches_method_param = !ty.name.contains('.')
+        && method_params
+            .iter()
+            .any(|g| crate::schema::same_type_param(g, &ty.name));
+    if !matches_method_param
+        && !index.has_own_member_type(&ty.name, ctx)
+        && let Some(subst) = crate::schema::lookup_binding(bindings, &ty.name)
+    {
         let mut t = subst.clone();
         t.array += ty.array;
         t.nullable |= ty.nullable;
         return t;
     }
+    let matches_class_param = !ty.name.contains('.')
+        && class_params
+            .iter()
+            .any(|g| crate::schema::same_type_param(g, &ty.name));
     Type {
-        is_type_var: ty.is_type_var
-            || (!ty.name.contains('.')
-                && in_scope_params
-                    .iter()
-                    .any(|g| crate::schema::same_type_param(g, &ty.name))),
+        is_type_var: ty.is_type_var || matches_method_param || matches_class_param,
         args: ty
             .args
             .iter()
-            .map(|a| substitute_with_type_vars(a, bindings, in_scope_params))
+            .map(|a| {
+                substitute_with_type_vars(a, ctx, index, bindings, class_params, method_params)
+            })
             .collect(),
         ..ty.clone()
     }
@@ -1319,13 +1331,16 @@ fn effective_controller_with_broken<'a>(
     let mut methods = Vec::new();
     let mut signatures = BTreeSet::new();
     let own_type_params = index.collect_type_params(c);
+    let empty_bindings = BTreeMap::new();
     for m in &c.methods {
-        let mut method_type_params = own_type_params.clone();
-        method_type_params.extend(m.generics.iter().cloned());
+        let method_type_params: BTreeSet<String> = m.generics.iter().cloned().collect();
         if ancestors.is_empty() {
             let return_type = substitute_with_type_vars(
                 &Type::parse(&m.ty),
-                &BTreeMap::new(),
+                c,
+                index,
+                &empty_bindings,
+                &own_type_params,
                 &method_type_params,
             );
             let param_types = m
@@ -1334,7 +1349,10 @@ fn effective_controller_with_broken<'a>(
                 .map(|p| {
                     substitute_with_type_vars(
                         &Type::parse(&p.ty),
-                        &BTreeMap::new(),
+                        c,
+                        index,
+                        &empty_bindings,
+                        &own_type_params,
                         &method_type_params,
                     )
                 })
@@ -1373,7 +1391,10 @@ fn effective_controller_with_broken<'a>(
         signatures.insert(key);
         let return_type = substitute_with_type_vars(
             &Type::parse(&merged.ty),
-            &BTreeMap::new(),
+            c,
+            index,
+            &empty_bindings,
+            &own_type_params,
             &method_type_params,
         );
         let param_types = merged
@@ -1382,7 +1403,10 @@ fn effective_controller_with_broken<'a>(
             .map(|p| {
                 substitute_with_type_vars(
                     &Type::parse(&p.ty),
-                    &BTreeMap::new(),
+                    c,
+                    index,
+                    &empty_bindings,
+                    &own_type_params,
                     &method_type_params,
                 )
             })
@@ -1397,6 +1421,7 @@ fn effective_controller_with_broken<'a>(
         });
     }
     for (parent, bindings) in &ancestors {
+        let parent_class_params = index.collect_type_params(parent);
         for pm in &parent.methods {
             if (mappings(&pm.annotations).is_none()
                 && annotation(&pm.annotations, "Path").is_none())
@@ -1404,15 +1429,27 @@ fn effective_controller_with_broken<'a>(
             {
                 continue;
             }
-            let mut parent_type_params = index.collect_type_params(parent);
-            parent_type_params.extend(pm.generics.iter().cloned());
-            let return_type =
-                substitute_with_type_vars(&Type::parse(&pm.ty), bindings, &parent_type_params);
+            let parent_method_params: BTreeSet<String> = pm.generics.iter().cloned().collect();
+            let return_type = substitute_with_type_vars(
+                &Type::parse(&pm.ty),
+                parent,
+                index,
+                bindings,
+                &parent_class_params,
+                &parent_method_params,
+            );
             let param_types: Vec<Type> = pm
                 .params
                 .iter()
                 .map(|p| {
-                    substitute_with_type_vars(&Type::parse(&p.ty), bindings, &parent_type_params)
+                    substitute_with_type_vars(
+                        &Type::parse(&p.ty),
+                        parent,
+                        index,
+                        bindings,
+                        &parent_class_params,
+                        &parent_method_params,
+                    )
                 })
                 .collect();
             let mut inherited = pm.clone();

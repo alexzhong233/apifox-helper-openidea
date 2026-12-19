@@ -5090,4 +5090,99 @@ mod tests {
         prepare_upload_confirmation(&h.invocation(), &selected)
             .expect("selection scan on TreeController should pass");
     }
+
+    #[test]
+    fn member_class_shadows_controller_type_parameter() {
+        let h = openidea_plugin::mock::MockHost::install().with_capabilities(&[
+            "project.read",
+            "editor.read",
+            "storage",
+        ]);
+        h.add_file(
+            "src/api/ApiController.java",
+            r#"package api;
+import org.springframework.web.bind.annotation.*;
+
+@RestController
+@RequestMapping("/api")
+public class ApiController<T> {
+    public static class T {
+        public String id;
+    }
+
+    @GetMapping("/own")
+    public T own() {
+        return new T();
+    }
+}
+"#,
+        );
+        h.add_file(
+            "src/api/Base.java",
+            r#"package api;
+import org.springframework.web.bind.annotation.*;
+
+public class Base<T> {
+    public static class T {
+        public String code;
+    }
+
+    @GetMapping("/inherited")
+    public T inherited() {
+        return new T();
+    }
+}
+"#,
+        );
+        h.add_file(
+            "src/api/SubController.java",
+            r#"package api;
+import org.springframework.web.bind.annotation.*;
+
+@RestController
+@RequestMapping("/sub")
+public class SubController extends Base<String> {
+}
+"#,
+        );
+
+        host::storage::set(
+            "config:/project",
+            &serde_json::to_string(&Config {
+                project_id: "123".into(),
+                ..Default::default()
+            })
+            .unwrap(),
+        )
+        .unwrap();
+
+        let all = scan(&h.invocation(), "project").unwrap();
+        assert_eq!(all.endpoints.len(), 2);
+        assert!(all.warnings.is_empty(), "{:?}", all.warnings);
+        prepare_upload_confirmation(&h.invocation(), &all)
+            .expect("member-class shadowing scan should pass");
+
+        let spec = &all.document;
+        let own_schema = &spec["paths"]["/api/own"]["get"]["responses"]["200"]["content"]["application/json"]
+            ["schema"];
+        let own_ref = own_schema["$ref"]
+            .as_str()
+            .unwrap_or_else(|| panic!("own should have $ref: {spec}"));
+        let own_name = own_ref.strip_prefix("#/components/schemas/").unwrap();
+        assert!(
+            spec["components"]["schemas"][own_name]["properties"]["id"].is_object(),
+            "own member class T should expand id property: {spec}"
+        );
+
+        let inherited_schema = &spec["paths"]["/sub/inherited"]["get"]["responses"]["200"]["content"]
+            ["application/json"]["schema"];
+        let inherited_ref = inherited_schema["$ref"]
+            .as_str()
+            .unwrap_or_else(|| panic!("inherited should have $ref: {spec}"));
+        let inherited_name = inherited_ref.strip_prefix("#/components/schemas/").unwrap();
+        assert!(
+            spec["components"]["schemas"][inherited_name]["properties"]["code"].is_object(),
+            "inherited member class Base.T should expand code property: {spec}"
+        );
+    }
 }

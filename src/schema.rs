@@ -183,7 +183,9 @@ impl Type {
         ctx: &Class,
         index: &ClassIndex,
     ) -> Self {
-        if let Some(t) = lookup_binding(bindings, &self.name) {
+        if !index.has_own_member_type(&self.name, ctx)
+            && let Some(t) = lookup_binding(bindings, &self.name)
+        {
             let mut t = t.clone();
             t.array += self.array;
             t.nullable |= self.nullable;
@@ -457,12 +459,28 @@ impl<'a> ClassIndex<'a> {
         ResolveOutcome::Found(c)
     }
 
-    pub(crate) fn is_type_param(&self, name: &str, ctx: &Class) -> bool {
+    pub(crate) fn has_own_member_type(&self, name: &str, ctx: &Class) -> bool {
         if name.contains('.') {
             return false;
         }
-        if ctx.generics.iter().any(|g| same_type_param(g, name)) {
-            return true;
+        let ctx_mod = source_module_path(&ctx.path);
+        let mut buf = String::new();
+        if !ctx.package.is_empty() {
+            buf.push_str(&ctx.package);
+            buf.push('.');
+        }
+        buf.push_str(&ctx.name);
+        buf.push('.');
+        buf.push_str(name);
+        self.get_qualified_for(&buf, ctx).is_some()
+            || !self
+                .broken_for_qualified_in_module(&buf, ctx_mod, false)
+                .is_empty()
+    }
+
+    pub(crate) fn is_type_param(&self, name: &str, ctx: &Class) -> bool {
+        if name.contains('.') {
+            return false;
         }
         let ctx_mod = source_module_path(&ctx.path);
         let mut buf = String::new();
@@ -474,13 +492,7 @@ impl<'a> ClassIndex<'a> {
                 buf.push('.');
             }
             buf.push_str(enclosing);
-            if enclosing != ctx.name
-                && self
-                    .get_qualified_for(&buf, ctx)
-                    .is_some_and(|outer| outer.generics.iter().any(|g| same_type_param(g, name)))
-            {
-                return true;
-            }
+            let enclosing_len = buf.len();
             buf.push('.');
             buf.push_str(name);
             if self.get_qualified_for(&buf, ctx).is_some()
@@ -489,6 +501,16 @@ impl<'a> ClassIndex<'a> {
                     .is_empty()
             {
                 return false;
+            }
+            buf.truncate(enclosing_len);
+            let has_param = if enclosing == ctx.name {
+                ctx.generics.iter().any(|g| same_type_param(g, name))
+            } else {
+                self.get_qualified_for(&buf, ctx)
+                    .is_some_and(|outer| outer.generics.iter().any(|g| same_type_param(g, name)))
+            };
+            if has_param {
+                return true;
             }
             match enclosing.rsplit_once('.') {
                 Some((parent, _)) => enclosing = parent,
@@ -499,7 +521,12 @@ impl<'a> ClassIndex<'a> {
     }
 
     pub(crate) fn collect_type_params(&self, ctx: &Class) -> BTreeSet<String> {
-        let mut params: BTreeSet<String> = ctx.generics.iter().cloned().collect();
+        let mut params: BTreeSet<String> = ctx
+            .generics
+            .iter()
+            .filter(|g| self.is_type_param(g, ctx))
+            .cloned()
+            .collect();
         let mut buf = String::new();
         let mut enclosing = ctx.name.as_str();
         while let Some((parent, _)) = enclosing.rsplit_once('.') {
