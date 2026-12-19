@@ -331,25 +331,28 @@ fn load_rule_files(
     ),
     Error,
 > {
-    let mut found = BTreeSet::new();
+    // 保留宿主返回的读取路径，相对路径只用于模块归属和诊断。
+    let mut found = std::collections::BTreeMap::new();
     for path in project.find_files("**/.apifox-helper.properties", 200)? {
         let rel = relative(root, &path);
         if !source::ignored_path(&rel) {
-            found.insert(rel);
+            found.insert(rel, path);
         }
     }
     if project.exists(".apifox-helper.properties")? {
-        found.insert(".apifox-helper.properties".into());
+        found
+            .entry(".apifox-helper.properties".into())
+            .or_insert_with(|| ".apifox-helper.properties".into());
     }
-    let mut candidates: Vec<(String, String)> = found
+    let mut candidates: Vec<_> = found
         .into_iter()
-        .filter_map(|rel| {
+        .filter_map(|(rel, path)| {
             let module_path = if rel == ".apifox-helper.properties" {
                 String::new()
             } else {
                 rel.strip_suffix("/.apifox-helper.properties")?.to_owned()
             };
-            Some((rel, module_path))
+            Some((rel, module_path, path))
         })
         .collect();
     candidates.sort_by(|a, b| {
@@ -359,8 +362,8 @@ fn load_rule_files(
 
     let mut warnings = Vec::new();
     let mut rule_prefixes = std::collections::BTreeMap::new();
-    for (rel, module_path) in candidates {
-        let text = project.read_file(&rel)?;
+    for (rel, module_path, path) in candidates {
+        let text = project.read_file(&path)?;
         let outcome = if module_path.is_empty() {
             crate::rules::apply_with_prefix(classes, &text)
         } else {
@@ -6000,8 +6003,9 @@ subprojects {
     #[test]
     fn gradle_implicit_parents_respect_project_dirs() {
         let h = openidea_plugin::mock::MockHost::install().with_capabilities(&["project.read"]);
+        h.set_project_root(Some("/workspace"));
         h.add_file(
-            "settings.gradle",
+            "/workspace/settings.gradle",
             "include ':api:leaf', ':models'\nproject(':api').projectDir = file('modules/api')",
         );
         h.add_file("build.gradle", "subprojects { if (name == 'api') { dependencies { implementation project(':models') } } }");
@@ -6121,9 +6125,14 @@ subprojects {
             "editor.read",
             "storage",
         ]);
+        h.set_project_root(Some("/workspace"));
+        h.add_file(
+            "/workspace/.apifox-helper.properties",
+            "class.prefix.path=/v1",
+        );
         h.add_file("settings.gradle", "include ':app', ':a', ':z'");
         h.add_file(
-            "app/build.gradle",
+            "/workspace/app/build.gradle",
             "dependencies { implementation project(':z') }",
         );
         h.add_file("app/src/main/java/api/C.java", "package api;\n@RestController public class C { @GetMapping(\"/user\") public dto.UserDto get() { return null; } }");
@@ -6138,5 +6147,6 @@ subprojects {
             ["schema"];
         let example = schema_example(&export.document, schema);
         assert!(example.get("zOnly").is_some(), "{example}");
+        assert_eq!(export.rule_prefixes[""], "/v1");
     }
 }

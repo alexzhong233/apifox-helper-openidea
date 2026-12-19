@@ -973,22 +973,24 @@ pub fn collect_workspace_module_deps(
         .filter(|r| host::fs::stat(r).is_ok())
         .map(|r| r.trim_end_matches(['/', '\\']).to_string())
         .collect();
-    let mut pom_paths = BTreeSet::new();
+    let mut pom_paths = BTreeMap::new();
     if let Ok(files) = project.find_files("**/pom.xml", MAX_POM_FILES) {
         for path in files {
             let rel = rel_workspace_path(root, &path);
             if !source::ignored_path(&rel) {
-                pom_paths.insert(rel);
+                pom_paths.insert(rel, path);
             }
         }
     }
     if project.exists("pom.xml")? {
-        pom_paths.insert("pom.xml".to_string());
+        pom_paths
+            .entry("pom.xml".to_string())
+            .or_insert_with(|| "pom.xml".to_string());
     }
     let mut raw_poms = Vec::new();
-    for rel in pom_paths {
+    for (rel, path) in pom_paths {
         check_cancelled(task)?;
-        if let Ok(text) = project.read_file(&rel) {
+        if let Ok(text) = project.read_file(&path) {
             let module_path = rel.strip_suffix("/pom.xml").unwrap_or("").to_string();
             let depth = rel.bytes().filter(|&b| b == b'/').count();
             raw_poms.push((depth, rel, module_path, parse_pom(&text)));
@@ -1082,9 +1084,12 @@ pub fn collect_workspace_module_deps(
     let mut project_dirs: HashMap<String, String> = HashMap::new();
     let mut settings_texts = Vec::new();
     for settings_file in ["settings.gradle.kts", "settings.gradle"] {
-        if project.exists(settings_file)?
-            && let Ok(text) = project.read_file(settings_file)
-        {
+        let path = if project.exists(settings_file)? {
+            settings_file.to_owned()
+        } else {
+            format!("{}/{settings_file}", root.trim_end_matches(['/', '\\']))
+        };
+        if let Ok(text) = project.read_file(&path) {
             let cleaned = strip_gradle_comments(&text);
             parse_gradle_settings_project_dirs(&cleaned, &mut project_dirs);
             settings_texts.push(cleaned);
@@ -1098,26 +1103,28 @@ pub fn collect_workspace_module_deps(
     for cleaned in &settings_texts {
         parse_gradle_settings_includes(cleaned, &project_dirs, &mut known_gradle_modules);
     }
-    let mut gradle_paths = BTreeSet::new();
+    let mut gradle_paths = BTreeMap::new();
     for glob in ["**/build.gradle", "**/build.gradle.kts"] {
         if let Ok(files) = project.find_files(glob, 100) {
             for path in files {
                 let rel = rel_workspace_path(root, &path);
                 if !source::ignored_path(&rel) {
-                    gradle_paths.insert(rel);
+                    gradle_paths.insert(rel, path);
                 }
             }
         }
     }
     for root_gradle in ["build.gradle.kts", "build.gradle"] {
         if project.exists(root_gradle)? {
-            gradle_paths.insert(root_gradle.to_string());
+            gradle_paths
+                .entry(root_gradle.to_string())
+                .or_insert_with(|| root_gradle.to_string());
         }
     }
     let mut gradle_builds = Vec::new();
-    for rel in gradle_paths {
+    for (rel, path) in gradle_paths {
         check_cancelled(task)?;
-        if let Ok(text) = project.read_file(&rel) {
+        if let Ok(text) = project.read_file(&path) {
             let module_path = rel
                 .strip_suffix("/build.gradle.kts")
                 .or_else(|| rel.strip_suffix("/build.gradle"))
