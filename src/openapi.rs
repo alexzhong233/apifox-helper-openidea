@@ -1154,14 +1154,18 @@ fn bound_type_with_broken(
             ..ty.clone()
         };
     }
-    let (name, module_path) = match index.resolve_with_request_mod(&ty.name, ctx, true, req_mod) {
+    use crate::schema::TypeOrigin;
+    let (name, origin) = match index.resolve_with_request_mod(&ty.name, ctx, true, req_mod) {
         ResolveOutcome::Found(c) => (
             c.qualified(),
-            if c.is_external {
-                String::new()
-            } else {
-                crate::schema::source_module_path(&c.path).to_string()
-            },
+            TypeOrigin::resolved(
+                c,
+                if ctx.is_external {
+                    req_mod
+                } else {
+                    Some(crate::schema::source_module_path(&ctx.path))
+                },
+            ),
         ),
         ResolveOutcome::Broken {
             warnings,
@@ -1170,16 +1174,16 @@ fn bound_type_with_broken(
             broken_warnings.extend(warnings);
             (
                 qualified.unwrap_or_else(|| Schemas::external_name(&ty.name, ctx)),
-                String::new(),
+                TypeOrigin::Unbound,
             )
         }
         ResolveOutcome::Ambiguous(_) | ResolveOutcome::Missing => {
-            (Schemas::external_name(&ty.name, ctx), String::new())
+            (Schemas::external_name(&ty.name, ctx), TypeOrigin::Unbound)
         }
     };
     Type {
         name,
-        module_path,
+        origin,
         args: ty
             .args
             .iter()

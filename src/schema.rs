@@ -58,6 +58,24 @@ pub(crate) fn temporal_format(name: &str) -> Option<&'static str> {
     })
 }
 
+/// 根模块的路径为空，仍是已绑定的工作区类型。外部类型按引用方解析嵌套字段。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum TypeOrigin {
+    Unbound,
+    Workspace(String),
+    External(String),
+}
+
+impl TypeOrigin {
+    pub(crate) fn resolved(class: &Class, request_module: Option<&str>) -> Self {
+        if class.is_external {
+            Self::External(request_module.unwrap_or_default().to_owned())
+        } else {
+            Self::Workspace(source_module_path(&class.path).to_owned())
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Type {
     pub name: String,
@@ -65,7 +83,7 @@ pub struct Type {
     pub array: u32,
     pub nullable: bool,
     pub(crate) is_type_var: bool,
-    pub(crate) module_path: String,
+    pub(crate) origin: TypeOrigin,
 }
 impl Type {
     pub fn parse(s: &str) -> Self {
@@ -110,7 +128,7 @@ impl Type {
             array,
             nullable,
             is_type_var: false,
-            module_path: String::new(),
+            origin: TypeOrigin::Unbound,
         }
     }
     pub fn simple(&self) -> &str {
@@ -136,19 +154,14 @@ impl Type {
         )
     }
     pub(crate) fn cache_signature(&self) -> String {
+        let prefix = match &self.origin {
+            _ if self.is_type_var => "$".to_owned(),
+            TypeOrigin::Workspace(path) if !path.is_empty() => format!("{path}::"),
+            TypeOrigin::External(path) => format!("ext-ctx:{path}::"),
+            _ => String::new(),
+        };
         format!(
-            "{}{}{}{}{}{}",
-            if self.is_type_var { "$" } else { "" },
-            if !self.is_type_var && !self.module_path.is_empty() {
-                &self.module_path
-            } else {
-                ""
-            },
-            if !self.is_type_var && !self.module_path.is_empty() {
-                "::"
-            } else {
-                ""
-            },
+            "{prefix}{}{}{}",
             self.name,
             if self.args.is_empty() {
                 String::new()
@@ -468,17 +481,6 @@ impl<'a> ClassIndex<'a> {
             .collect::<BTreeSet<_>>()
             .into_iter()
             .collect()
-    }
-
-    pub(crate) fn has_relevant_broken_source(&self, req_mod: &str) -> bool {
-        self.broken_sources.iter().any(|b| {
-            let broken_mod = source_module_path(&b.path);
-            broken_mod == req_mod
-                || self
-                    .module_deps
-                    .get(req_mod)
-                    .is_some_and(|deps| deps.contains(broken_mod))
-        })
     }
 
     fn effective_request_module<'b>(
@@ -1115,18 +1117,6 @@ impl<'a> Schemas<'a> {
             self.request_module_stack.last().map(String::as_str)
         }
     }
-    fn external_cache_module_id(&self, class: &Class, req_mod: Option<&str>) -> String {
-        if !class.is_external {
-            return class_module_id(class);
-        }
-        if let Some(rm) = req_mod
-            && self.index.has_relevant_broken_source(rm)
-        {
-            format!("ext-ctx:{rm}")
-        } else {
-            String::new()
-        }
-    }
     fn warn_model_rules(&mut self, class: &Class) {
         if class.is_external || class.path.is_empty() {
             return;
@@ -1208,31 +1198,30 @@ impl<'a> Schemas<'a> {
         if ty.is_type_var {
             return None;
         }
-        if !ty.module_path.is_empty()
-            && let Some(c) = self
+        match &ty.origin {
+            TypeOrigin::Workspace(module) => self.index.get_qualified_in_module(&ty.name, module),
+            TypeOrigin::External(_) => self
                 .index
-                .get_qualified_in_module(&ty.name, &ty.module_path)
-        {
-            return Some(c);
+                .by_qualified
+                .get(&ty.name)?
+                .iter()
+                .map(|&idx| &self.classes[idx])
+                .find(|c| c.is_external),
+            TypeOrigin::Unbound => self.resolve(&ty.name, ctx),
         }
-        self.resolve(&ty.name, ctx)
     }
     fn canonical(&mut self, ty: &Type, ctx: &Class) -> Type {
         let req_mod = self.effective_request_module(ctx).map(str::to_owned);
-        let (name, module_path, is_var) = if ty.is_type_var {
-            (ty.name.clone(), String::new(), true)
-        } else if !ty.module_path.is_empty() {
-            (ty.name.clone(), ty.module_path.clone(), false)
+        let (name, origin) = if ty.is_type_var || ty.origin != TypeOrigin::Unbound {
+            (ty.name.clone(), ty.origin.clone())
         } else {
             match self
                 .index
                 .resolve_with_request_mod(&ty.name, ctx, true, req_mod.as_deref())
             {
-                ResolveOutcome::Found(c) => (
-                    c.qualified(),
-                    self.external_cache_module_id(c, req_mod.as_deref()),
-                    false,
-                ),
+                ResolveOutcome::Found(c) => {
+                    (c.qualified(), TypeOrigin::resolved(c, req_mod.as_deref()))
+                }
                 ResolveOutcome::Ambiguous(candidates) => {
                     self.warn(format!(
                         "类型 {} 存在歧义（{}）：{}，未选择任一模型",
@@ -1240,7 +1229,7 @@ impl<'a> Schemas<'a> {
                         ctx.path,
                         candidates.into_iter().collect::<Vec<_>>().join("、")
                     ));
-                    (Self::external_name(&ty.name, ctx), String::new(), false)
+                    (Self::external_name(&ty.name, ctx), TypeOrigin::Unbound)
                 }
                 ResolveOutcome::Broken {
                     warnings,
@@ -1251,19 +1240,17 @@ impl<'a> Schemas<'a> {
                     }
                     (
                         qualified.unwrap_or_else(|| Self::external_name(&ty.name, ctx)),
-                        String::new(),
-                        false,
+                        TypeOrigin::Unbound,
                     )
                 }
                 ResolveOutcome::Missing => {
-                    (Self::external_name(&ty.name, ctx), String::new(), false)
+                    (Self::external_name(&ty.name, ctx), TypeOrigin::Unbound)
                 }
             }
         };
         Type {
             name,
-            is_type_var: is_var,
-            module_path,
+            origin,
             args: ty.args.iter().map(|t| self.canonical(t, ctx)).collect(),
             ..ty.clone()
         }
@@ -1549,10 +1536,13 @@ impl<'a> Schemas<'a> {
             ));
             return json!({"type":"object","description":format!("未解析类型：{signature}"),"x-apifox-unresolved":signature});
         };
-        let req_mod = self.effective_request_module(ctx).map(str::to_owned);
+        let req_mod = match &ty.origin {
+            TypeOrigin::External(module) => Some(module.clone()),
+            _ => self.effective_request_module(ctx).map(str::to_owned),
+        };
         let resolved = Type {
             name,
-            module_path: self.external_cache_module_id(class, req_mod.as_deref()),
+            origin: TypeOrigin::resolved(class, req_mod.as_deref()),
             is_type_var: false,
             args: ty.args.iter().map(|t| self.canonical(t, ctx)).collect(),
             ..ty.clone()
@@ -2056,10 +2046,18 @@ impl<'a> Schemas<'a> {
             *counts.entry(model_name(ty)).or_default() += 1;
         }
         let mut used: BTreeSet<String> = counts.keys().chain(declared.keys()).cloned().collect();
+        // 引用方仅用于隔离缓存，单一外部模型仍保留原有导出名称。
+        fn declaration_id(ty: &Type) -> String {
+            if matches!(ty.origin, TypeOrigin::External(_)) {
+                ty.signature()
+            } else {
+                ty.cache_signature()
+            }
+        }
         fn ambiguous(ty: &Type, declared: &BTreeMap<String, BTreeSet<String>>) -> bool {
             declared
                 .get(&model_name(ty))
-                .is_some_and(|types| types.iter().any(|name| name != &ty.cache_signature()))
+                .is_some_and(|types| types.iter().any(|name| name != &declaration_id(ty)))
                 || ty.args.iter().any(|arg| ambiguous(arg, declared))
         }
         self.types
@@ -2068,8 +2066,10 @@ impl<'a> Schemas<'a> {
                 let base = model_name(ty);
                 let own_class = declared
                     .get(&base)
-                    .is_some_and(|types| types.len() == 1 && types.contains(&ty.cache_signature()));
-                let collision = (counts[&base] > 1 && !own_class) || ambiguous(ty, &declared);
+                    .is_some_and(|types| types.len() == 1 && types.contains(&declaration_id(ty)));
+                let collision = (counts[&base] > 1
+                    && (!own_class || matches!(ty.origin, TypeOrigin::External(_))))
+                    || ambiguous(ty, &declared);
                 let name = if collision {
                     let mut candidate =
                         format!("{base}_{:016x}", signature_hash(&ty.cache_signature()));

@@ -513,7 +513,16 @@ fn load_project_sources(
             }
         }
     }
-    if !broken_sources.is_empty() {
+    // 即使语法完整，跨模块同名类也需要按声明依赖选择。普通项目避免额外读取构建文件。
+    let mut owners = std::collections::HashMap::new();
+    if !broken_sources.is_empty()
+        || classes.iter().any(|class| {
+            let module = crate::schema::source_module_path(&class.path);
+            owners
+                .insert((&class.package, &class.name), module)
+                .is_some_and(|prev| prev != module)
+        })
+    {
         settings.set_module_deps(crate::external::collect_workspace_module_deps(
             project, root, task,
         )?);
@@ -5986,5 +5995,148 @@ subprojects {
             !module_deps.contains_key("models") && !module_deps.contains_key("common"),
             "models and common should have no edges: {module_deps:?}"
         );
+    }
+
+    #[test]
+    fn gradle_implicit_parents_respect_project_dirs() {
+        let h = openidea_plugin::mock::MockHost::install().with_capabilities(&["project.read"]);
+        h.add_file(
+            "settings.gradle",
+            "include ':api:leaf', ':models'\nproject(':api').projectDir = file('modules/api')",
+        );
+        h.add_file("build.gradle", "subprojects { if (name == 'api') { dependencies { implementation project(':models') } } }");
+        let proj = project(&h.invocation()).unwrap();
+        let deps =
+            crate::external::collect_workspace_module_deps(&proj, &proj.root().unwrap(), None)
+                .unwrap();
+        assert_eq!(
+            deps,
+            std::collections::BTreeMap::from([(
+                "modules/api".into(),
+                BTreeSet::from(["models".into()])
+            )])
+        );
+    }
+
+    #[test]
+    fn gradle_constraints_do_not_create_dependencies() {
+        let h = openidea_plugin::mock::MockHost::install().with_capabilities(&["project.read"]);
+        h.add_file(
+            "settings.gradle.kts",
+            "include(\":app\", \":models\", \":real\")",
+        );
+        h.add_file(
+            "app/build.gradle.kts",
+            r#"dependencies {
+            constraints { implementation(project(":models")) { because("}") } }
+            constraints.add("implementation", project(":models"))
+            implementation(project(":real"))
+        }"#,
+        );
+        let proj = project(&h.invocation()).unwrap();
+        let deps =
+            crate::external::collect_workspace_module_deps(&proj, &proj.root().unwrap(), None)
+                .unwrap();
+        assert_eq!(deps["app"], BTreeSet::from(["real".into()]));
+    }
+
+    #[test]
+    fn root_generic_binding_survives_worker_context() {
+        let h = openidea_plugin::mock::MockHost::install().with_capabilities(&[
+            "project.read",
+            "editor.read",
+            "storage",
+        ]);
+        h.add_file("src/main/java/api/C.java", "package api;\n@RestController public class C { @GetMapping(\"/box\") public common.Box<dto.UserDto> box() { return null; } }");
+        h.add_file(
+            "worker/src/main/java/common/Box.java",
+            "package common;\npublic class Box<T> { public T item; }",
+        );
+        h.add_file(
+            "src/main/java/dto/UserDto.java",
+            "package dto;\npublic class UserDto { public String rootOnly; }",
+        );
+        h.add_file(
+            "worker/src/main/java/dto/UserDto.java",
+            "package dto;\npublic class UserDto { public String workerOnly; }",
+        );
+        let export = scan(&h.invocation(), "project").unwrap();
+        let schema = &export.endpoints[0].operation["responses"]["200"]["content"]["application/json"]
+            ["schema"];
+        let example = schema_example(&export.document, schema);
+        assert!(example["item"].get("rootOnly").is_some(), "{example}");
+    }
+
+    #[test]
+    fn clean_external_cache_is_scoped_to_request_module() {
+        let mut classes = source::parse(
+            "external/common/Envelope.java",
+            "package common;\npublic class Envelope { public dto.UserDto data; }",
+        );
+        classes[0].is_external = true;
+        for module in ["a", "b"] {
+            classes.extend(source::parse(
+                &format!("{module}/src/main/java/dto/UserDto.java"),
+                &format!("package dto;\npublic class UserDto {{ public String {module}Only; }}"),
+            ));
+        }
+        for module in ["b", "c"] {
+            classes.extend(source::parse(&format!("{module}/src/main/java/api/C.java"), &format!("package api;\n@RestController public class C {{ @GetMapping(\"/{module}\") public common.Envelope get() {{ return null; }} }}")));
+        }
+        for _ in 0..2 {
+            let export = openapi::generate_with_diagnostics(
+                &classes,
+                &Scope::default(),
+                "API",
+                &Default::default(),
+                &[],
+                &[],
+            );
+            assert_eq!(export.endpoints.len(), 2);
+            for ep in &export.endpoints {
+                let filtered = filter_export(
+                    export.clone(),
+                    &[ep.operation["operationId"].as_str().unwrap().to_owned()],
+                )
+                .unwrap();
+                let schema =
+                    &ep.operation["responses"]["200"]["content"]["application/json"]["schema"];
+                let example = schema_example(&filtered.document, schema);
+                let field = if ep.module_path == "b" {
+                    "bOnly"
+                } else {
+                    "aOnly"
+                };
+                assert!(example["data"].get(field).is_some(), "{field}: {example}");
+            }
+            let n = classes.len();
+            classes.swap(n - 2, n - 1);
+        }
+    }
+
+    #[test]
+    fn clean_scan_prefers_declared_dependency_among_duplicate_models() {
+        let h = openidea_plugin::mock::MockHost::install().with_capabilities(&[
+            "project.read",
+            "editor.read",
+            "storage",
+        ]);
+        h.add_file("settings.gradle", "include ':app', ':a', ':z'");
+        h.add_file(
+            "app/build.gradle",
+            "dependencies { implementation project(':z') }",
+        );
+        h.add_file("app/src/main/java/api/C.java", "package api;\n@RestController public class C { @GetMapping(\"/user\") public dto.UserDto get() { return null; } }");
+        for module in ["a", "z"] {
+            h.add_file(
+                &format!("{module}/src/main/java/dto/UserDto.java"),
+                &format!("package dto;\npublic class UserDto {{ public String {module}Only; }}"),
+            );
+        }
+        let export = scan(&h.invocation(), "project").unwrap();
+        let schema = &export.endpoints[0].operation["responses"]["200"]["content"]["application/json"]
+            ["schema"];
+        let example = schema_example(&export.document, schema);
+        assert!(example.get("zOnly").is_some(), "{example}");
     }
 }

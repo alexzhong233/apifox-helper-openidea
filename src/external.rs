@@ -1440,9 +1440,17 @@ fn parse_gradle_settings_includes(
             while let Some(q_idx) = scan.find(['"', '\'']) {
                 if let Some((lit, lit_tail)) = read_quoted_literal(&scan[q_idx..]) {
                     let key = normalize_gradle_project_path(&lit);
-                    if !key.is_empty() {
-                        let resolved = project_dirs.get(&key).cloned().unwrap_or(key);
-                        known_gradle_modules.insert(resolved);
+                    // include(":api:leaf") 同时创建 :api，各级目录可独立重映射。
+                    for end in key.match_indices('/').map(|(i, _)| i).chain([key.len()]) {
+                        let logical = &key[..end];
+                        if !logical.is_empty() {
+                            known_gradle_modules.insert(
+                                project_dirs
+                                    .get(logical)
+                                    .cloned()
+                                    .unwrap_or_else(|| logical.to_owned()),
+                            );
+                        }
                     }
                     scan = lit_tail;
                 } else {
@@ -1915,6 +1923,24 @@ fn collect_gradle_deps_block(
             quote = Some(bytes[i]);
             i += 1;
             continue;
+        }
+        // 约束只限制版本，不会把目标项目加入类路径。
+        if let Some(after) = deps_body[i..].strip_prefix("constraints")
+            && is_ident_boundary(bytes, i, i + "constraints".len())
+        {
+            let after = after.trim_start();
+            let group = if let Some(body) = after.strip_prefix('{') {
+                read_balanced_group(body, b'{', b'}')
+            } else {
+                after
+                    .strip_prefix(".add")
+                    .and_then(|s| s.trim_start().strip_prefix('('))
+                    .and_then(|args| read_balanced_group(args, b'(', b')'))
+            };
+            if let Some((_, tail)) = group {
+                i = bytes.len() - tail.len();
+                continue;
+            }
         }
         if bytes[i] == b'{' {
             if let Some((body, tail)) = read_balanced_group(&deps_body[i + 1..], b'{', b'}') {
