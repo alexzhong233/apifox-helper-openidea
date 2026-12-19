@@ -5511,4 +5511,119 @@ public class SubController extends Base<String> {
         );
         assert!(prepare_upload_confirmation(&h.invocation(), &svc2_filtered).is_err());
     }
+
+    #[test]
+    fn gradle_settings_project_dir_and_config_blocks_do_not_corrupt_module_deps() {
+        let h = openidea_plugin::mock::MockHost::install().with_capabilities(&[
+            "project.read",
+            "editor.read",
+            "storage",
+        ]);
+        h.add_file(
+            "settings.gradle.kts",
+            r#"
+include(":models", ":app", ":tools")
+project(":models").projectDir = file("modules/models")
+project(":app").projectDir = File(rootDir, "modules/app")
+rootProject.name = "demo"
+"#,
+        );
+        h.add_file(
+            "build.gradle.kts",
+            r#"
+buildscript {
+    dependencies {
+        classpath(project(":tools"))
+    }
+}
+project(":tools") {
+    tasks.register("lint") {}
+}
+"#,
+        );
+        h.add_file(
+            "modules/app/build.gradle.kts",
+            r#"
+dependencies {
+    implementation(project(":models"))
+}
+"#,
+        );
+        let inv = h.invocation();
+        let proj = project(&inv).unwrap();
+        let root = proj.root().unwrap();
+        let module_deps =
+            crate::external::collect_workspace_module_deps(&proj, &root, None).unwrap();
+        assert_eq!(
+            module_deps.get("modules/app").cloned().unwrap_or_default(),
+            BTreeSet::from(["modules/models".to_string()]),
+            "modules/app should depend only on modules/models: {module_deps:?}"
+        );
+        assert!(
+            !module_deps.contains_key(""),
+            "root should not depend on tools from config-only project() block: {module_deps:?}"
+        );
+
+        let mut ext_dto = source::parse(
+            "external/dto/UserDto.java",
+            "package dto;\npublic class UserDto { public String id; }\n",
+        )
+        .pop()
+        .unwrap();
+        ext_dto.is_external = true;
+
+        let broken_models = source::broken_source_summary(
+            "modules/models/src/main/java/dto/UserDto.java",
+            "package dto;\npublic class UserDto { public String broken;",
+            "源码语法未完成：第 2 行 { 未闭合（modules/models/src/main/java/dto/UserDto.java），请完成源码编辑后重新扫描".into(),
+        );
+        let broken_tools = source::broken_source_summary(
+            "tools/src/main/java/dto/UserDto.java",
+            "package dto;\npublic class UserDto { public String broken;",
+            "源码语法未完成：第 2 行 { 未闭合（tools/src/main/java/dto/UserDto.java），请完成源码编辑后重新扫描".into(),
+        );
+
+        let root_ctrl = source::parse(
+            "src/main/java/api/RootController.java",
+            "package api;\nimport dto.UserDto;\n@RestController\n@RequestMapping(\"/root\")\npublic class RootController {\n    @GetMapping(\"/u\") public UserDto u() { return null; }\n}\n",
+        )
+        .pop()
+        .unwrap();
+        let app_ctrl = source::parse(
+            "modules/app/src/main/java/api/AppController.java",
+            "package api;\nimport dto.UserDto;\n@RestController\n@RequestMapping(\"/app\")\npublic class AppController {\n    @GetMapping(\"/u\") public UserDto u() { return null; }\n}\n",
+        )
+        .pop()
+        .unwrap();
+
+        let ctx = crate::project::ProjectContext {
+            module_deps,
+            ..Default::default()
+        };
+        let export = openapi::generate_with_diagnostics(
+            &[ext_dto, root_ctrl, app_ctrl],
+            &Scope::default(),
+            "API",
+            &ctx,
+            &[broken_models, broken_tools],
+            &[],
+        );
+
+        let ep_for = |file: &str| export.endpoints.iter().find(|ep| ep.file == file).unwrap();
+        assert!(
+            ep_for("src/main/java/api/RootController.java")
+                .warnings
+                .is_empty(),
+            "RootController should not be vetoed by tools/UserDto: {:?}",
+            ep_for("src/main/java/api/RootController.java").warnings
+        );
+        assert!(
+            ep_for("modules/app/src/main/java/api/AppController.java")
+                .warnings
+                .iter()
+                .any(|w| w.contains("modules/models/src/main/java/dto/UserDto.java")),
+            "AppController should be vetoed by modules/models/UserDto: {:?}",
+            ep_for("modules/app/src/main/java/api/AppController.java").warnings
+        );
+    }
 }

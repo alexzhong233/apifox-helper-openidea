@@ -1078,11 +1078,14 @@ pub fn collect_workspace_module_deps(
         }
     }
     for (from_mod, cleaned) in &gradle_builds {
-        for target in extract_gradle_project_refs(cleaned, &project_dirs, &known_gradle_modules) {
-            if &target != from_mod {
-                direct.entry(from_mod.clone()).or_default().insert(target);
-            }
-        }
+        collect_gradle_script_deps(
+            from_mod,
+            cleaned,
+            &project_dirs,
+            &known_gradle_modules,
+            &mut direct,
+            true,
+        );
     }
 
     // 3. Transitive closure (excluding self-edges)
@@ -1133,16 +1136,18 @@ fn strip_gradle_comments(text: &str) -> String {
     while i < bytes.len() {
         if let Some(q) = quote {
             if bytes[i] == b'\\' && i + 1 < bytes.len() {
-                out.push(bytes[i] as char);
-                out.push(bytes[i + 1] as char);
-                i += 2;
+                out.push('\\');
+                let ch = text[i + 1..].chars().next().unwrap();
+                out.push(ch);
+                i += 1 + ch.len_utf8();
                 continue;
             }
             if bytes[i] == q {
                 quote = None;
             }
-            out.push(bytes[i] as char);
-            i += 1;
+            let ch = text[i..].chars().next().unwrap();
+            out.push(ch);
+            i += ch.len_utf8();
             continue;
         }
         if bytes[i] == b'"' || bytes[i] == b'\'' {
@@ -1178,9 +1183,64 @@ fn strip_gradle_comments(text: &str) -> String {
 fn read_quoted_literal(s: &str) -> Option<(String, &str)> {
     let s = s.trim_start();
     let q = s.chars().next().filter(|&c| c == '"' || c == '\'')?;
-    let rest = &s[1..];
-    let end = rest.find(q)?;
-    Some((rest[..end].to_string(), &rest[end + 1..]))
+    let mut val = String::new();
+    let mut chars = s[1..].char_indices();
+    while let Some((idx, ch)) = chars.next() {
+        if ch == '\\' {
+            if let Some((_, esc)) = chars.next() {
+                val.push(esc);
+            }
+            continue;
+        }
+        if ch == q {
+            return Some((val, &s[1 + idx + ch.len_utf8()..]));
+        }
+        val.push(ch);
+    }
+    None
+}
+
+fn read_balanced_group(s: &str, open: u8, close: u8) -> Option<(&str, &str)> {
+    let bytes = s.as_bytes();
+    let mut depth = 1usize;
+    let mut i = 0usize;
+    let mut quote: Option<u8> = None;
+    while i < bytes.len() {
+        if let Some(q) = quote {
+            if bytes[i] == b'\\' && i + 1 < bytes.len() {
+                let ch = s[i + 1..].chars().next().unwrap();
+                i += 1 + ch.len_utf8();
+                continue;
+            }
+            if bytes[i] == q {
+                quote = None;
+            }
+            let ch = s[i..].chars().next().unwrap();
+            i += ch.len_utf8();
+            continue;
+        }
+        if bytes[i] == b'"' || bytes[i] == b'\'' {
+            quote = Some(bytes[i]);
+            i += 1;
+            continue;
+        }
+        if bytes[i] == open {
+            depth += 1;
+            i += 1;
+            continue;
+        }
+        if bytes[i] == close {
+            depth -= 1;
+            if depth == 0 {
+                return Some((&s[..i], &s[i + 1..]));
+            }
+            i += 1;
+            continue;
+        }
+        let ch = s[i..].chars().next().unwrap();
+        i += ch.len_utf8();
+    }
+    None
 }
 
 fn normalize_gradle_project_path(raw: &str) -> String {
@@ -1220,31 +1280,40 @@ fn parse_gradle_settings_project_dirs(cleaned: &str, out: &mut HashMap<String, S
             rest = &rest[pos + "project".len()..];
             continue;
         };
-        let rhs = after_eq.trim_start();
-        if let Some(in_file) = rhs
-            .strip_prefix("file(")
-            .or_else(|| rhs.strip_prefix("File("))
+        let mut rhs = after_eq.trim_start();
+        if let Some(after_new) = rhs.strip_prefix("new")
+            && after_new.chars().next().is_some_and(char::is_whitespace)
         {
-            // Handle file("dir") or File(rootDir, "dir") by taking the last quoted literal inside (...)
-            let mut dir_lit = None;
-            let mut scan = in_file;
+            rhs = after_new.trim_start();
+        }
+        rhs = rhs.strip_prefix("java.io.").unwrap_or(rhs);
+        let file_call = rhs
+            .strip_prefix("file")
+            .or_else(|| rhs.strip_prefix("File"))
+            .map(str::trim_start)
+            .and_then(|s| s.strip_prefix('('));
+        if let Some(in_file) = file_call
+            && let Some((args, tail)) = read_balanced_group(in_file, b'(', b')')
+        {
+            let mut segments = Vec::new();
+            let mut scan = args;
             while let Some(q_idx) = scan.find(['"', '\'']) {
-                if let Some((lit, tail)) = read_quoted_literal(&scan[q_idx..]) {
-                    dir_lit = Some(lit);
-                    scan = tail;
+                if let Some((lit, lit_tail)) = read_quoted_literal(&scan[q_idx..]) {
+                    let norm = lit.trim().trim_start_matches("./").trim_matches('/');
+                    if !norm.is_empty() {
+                        segments.push(norm.to_string());
+                    }
+                    scan = lit_tail;
                 } else {
                     break;
                 }
             }
-            if let Some(dir) = dir_lit {
-                let norm = dir
-                    .trim()
-                    .trim_start_matches("./")
-                    .trim_matches('/')
-                    .to_string();
+            if !segments.is_empty() {
                 let key = normalize_gradle_project_path(&proj_spec);
-                out.insert(key, norm);
+                out.insert(key, segments.join("/"));
             }
+            rest = tail;
+            continue;
         }
         rest = after_eq;
     }
@@ -1265,15 +1334,118 @@ fn camel_to_delimited(s: &str, delim: char) -> String {
     out
 }
 
-fn extract_gradle_project_refs(
+fn is_ident_boundary(bytes: &[u8], start: usize, end: usize) -> bool {
+    let prev_ok = start
+        .checked_sub(1)
+        .and_then(|idx| bytes.get(idx).copied())
+        .is_none_or(|b| !b.is_ascii_alphanumeric() && b != b'_' && b != b'.');
+    let next_ok = bytes
+        .get(end)
+        .copied()
+        .is_none_or(|b| !b.is_ascii_alphanumeric() && b != b'_');
+    prev_ok && next_ok
+}
+
+fn collect_gradle_script_deps(
+    from_mod: &str,
     cleaned: &str,
+    project_dirs: &HashMap<String, String>,
+    known_gradle_modules: &BTreeSet<String>,
+    direct: &mut BTreeMap<String, BTreeSet<String>>,
+    allow_project_config_blocks: bool,
+) {
+    let bytes = cleaned.as_bytes();
+    let mut i = 0usize;
+    let mut quote: Option<u8> = None;
+    while i < bytes.len() {
+        if let Some(q) = quote {
+            if bytes[i] == b'\\' && i + 1 < bytes.len() {
+                let ch = cleaned[i + 1..].chars().next().unwrap();
+                i += 1 + ch.len_utf8();
+                continue;
+            }
+            if bytes[i] == q {
+                quote = None;
+            }
+            let ch = cleaned[i..].chars().next().unwrap();
+            i += ch.len_utf8();
+            continue;
+        }
+        if bytes[i] == b'"' || bytes[i] == b'\'' {
+            quote = Some(bytes[i]);
+            i += 1;
+            continue;
+        }
+        if bytes[i] == b'{' {
+            if let Some((_, tail)) = read_balanced_group(&cleaned[i + 1..], b'{', b'}') {
+                i = bytes.len() - tail.len();
+                continue;
+            }
+            break;
+        }
+        if cleaned[i..].starts_with("dependencies")
+            && is_ident_boundary(bytes, i, i + "dependencies".len())
+        {
+            let after = cleaned[i + "dependencies".len()..].trim_start();
+            if let Some(after_brace) = after.strip_prefix('{')
+                && let Some((deps_body, tail)) = read_balanced_group(after_brace, b'{', b'}')
+            {
+                for target in extract_gradle_project_refs_in_deps_block(
+                    deps_body,
+                    project_dirs,
+                    known_gradle_modules,
+                ) {
+                    if target != from_mod {
+                        direct
+                            .entry(from_mod.to_string())
+                            .or_default()
+                            .insert(target);
+                    }
+                }
+                i = bytes.len() - tail.len();
+                continue;
+            }
+        }
+        if allow_project_config_blocks
+            && cleaned[i..].starts_with("project")
+            && is_ident_boundary(bytes, i, i + "project".len())
+        {
+            let after = cleaned[i + "project".len()..].trim_start();
+            if let Some(after_paren) = after.strip_prefix('(')
+                && let Some((proj_args, after_args)) = read_balanced_group(after_paren, b'(', b')')
+                && let Some(after_brace) = after_args.trim_start().strip_prefix('{')
+                && let Some((proj_body, tail)) = read_balanced_group(after_brace, b'{', b'}')
+            {
+                if let Some((proj_spec, _)) = read_quoted_literal(proj_args) {
+                    let key = normalize_gradle_project_path(&proj_spec);
+                    let target_mod = project_dirs.get(&key).cloned().unwrap_or(key);
+                    collect_gradle_script_deps(
+                        &target_mod,
+                        proj_body,
+                        project_dirs,
+                        known_gradle_modules,
+                        direct,
+                        false,
+                    );
+                }
+                i = bytes.len() - tail.len();
+                continue;
+            }
+        }
+        let ch = cleaned[i..].chars().next().unwrap();
+        i += ch.len_utf8();
+    }
+}
+
+fn extract_gradle_project_refs_in_deps_block(
+    deps_body: &str,
     project_dirs: &HashMap<String, String>,
     known_gradle_modules: &BTreeSet<String>,
 ) -> BTreeSet<String> {
     let mut refs = BTreeSet::new();
 
     // 1. project(":a:b") / project(':a:b') / project(path = ":a:b") / project(path: ':a:b')
-    let mut rest = cleaned;
+    let mut rest = deps_body;
     while let Some(pos) = rest.find("project") {
         let before = pos
             .checked_sub(1)
@@ -1287,7 +1459,11 @@ fn extract_gradle_project_refs(
             rest = &rest[pos + "project".len()..];
             continue;
         };
-        let mut inner = after_paren.trim_start();
+        let Some((args, tail)) = read_balanced_group(after_paren, b'(', b')') else {
+            rest = after_paren;
+            continue;
+        };
+        let mut inner = args.trim_start();
         if let Some(after_path) = inner.strip_prefix("path") {
             let trimmed = after_path.trim_start();
             if let Some(after_sep) = trimmed
@@ -1302,11 +1478,11 @@ fn extract_gradle_project_refs(
             let resolved = project_dirs.get(&key).cloned().unwrap_or(key);
             refs.insert(resolved);
         }
-        rest = after_paren;
+        rest = tail;
     }
 
     // 2. Type-safe project accessors: projects.foo.bar
-    let mut acc_rest = cleaned;
+    let mut acc_rest = deps_body;
     while let Some(pos) = acc_rest.find("projects.") {
         let before = pos
             .checked_sub(1)
