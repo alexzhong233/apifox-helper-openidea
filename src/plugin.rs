@@ -5819,4 +5819,56 @@ subprojects {
             "app-new (version 2.0) should depend on workspace models 2.0: {module_deps:?}"
         );
     }
+
+    #[test]
+    fn gradle_relative_project_eof_plugins_and_else_branch_semantics() {
+        let h = openidea_plugin::mock::MockHost::install().with_capabilities(&[
+            "project.read",
+            "editor.read",
+            "storage",
+        ]);
+        h.add_file(
+            "settings.gradle.kts",
+            r#"
+include(":app", ":app:models", ":models", ":tools")
+project(":app:models").projectDir = file("custom/app-models")
+"#,
+        );
+        h.add_file(
+            "build.gradle.kts",
+            r#"
+project(":app") {
+    if (name == "app") {
+        dependencies {
+            implementation(project(":models"))
+        }
+    } else {
+        dependencies {
+            implementation(project(":tools"))
+        }
+    }
+}
+"#,
+        );
+        h.add_file(
+            "app/build.gradle.kts",
+            r#"
+dependencies {
+    implementation(project("models"))
+}
+"#,
+        );
+        h.add_file("tools/build.gradle.kts", "plugins { id(\"java\") }");
+
+        let inv = h.invocation();
+        let proj = project(&inv).unwrap();
+        let root = proj.root().unwrap();
+        let module_deps =
+            crate::external::collect_workspace_module_deps(&proj, &root, None).unwrap();
+        assert_eq!(
+            module_deps.get("app").cloned().unwrap_or_default(),
+            BTreeSet::from(["custom/app-models".to_string(), "models".to_string()]),
+            "app should resolve relative project('models') to custom/app-models and exclude else-branch tools: {module_deps:?}"
+        );
+    }
 }

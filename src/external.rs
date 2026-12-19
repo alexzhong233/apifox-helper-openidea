@@ -1090,6 +1090,10 @@ pub fn collect_workspace_module_deps(
             settings_texts.push(cleaned);
         }
     }
+    let dir_to_logical: HashMap<String, String> = project_dirs
+        .iter()
+        .map(|(logical, dir)| (dir.clone(), logical.clone()))
+        .collect();
     let mut known_gradle_modules = BTreeSet::new();
     for cleaned in &settings_texts {
         parse_gradle_settings_includes(cleaned, &project_dirs, &mut known_gradle_modules);
@@ -1129,6 +1133,7 @@ pub fn collect_workspace_module_deps(
             std::slice::from_ref(from_mod),
             cleaned,
             &project_dirs,
+            &dir_to_logical,
             &known_gradle_modules,
             &mut direct,
         );
@@ -1452,83 +1457,137 @@ fn parse_gradle_settings_includes(
     }
 }
 
-fn subproject_targets(scope_mod: &str, known_gradle_modules: &BTreeSet<String>) -> Vec<String> {
-    if scope_mod.is_empty() {
+fn resolve_gradle_project_spec(
+    raw_spec: &str,
+    declaring_dir: &str,
+    project_dirs: &HashMap<String, String>,
+    dir_to_logical: &HashMap<String, String>,
+) -> String {
+    let trimmed = raw_spec.trim();
+    let logical = if trimmed.starts_with(':') {
+        normalize_gradle_project_path(trimmed)
+    } else {
+        let declaring_logical = dir_to_logical
+            .get(declaring_dir)
+            .map(String::as_str)
+            .unwrap_or(declaring_dir);
+        let rel = normalize_gradle_project_path(trimmed);
+        if declaring_logical.is_empty() {
+            rel
+        } else if rel.is_empty() {
+            declaring_logical.to_string()
+        } else {
+            format!("{declaring_logical}/{rel}")
+        }
+    };
+    project_dirs.get(&logical).cloned().unwrap_or(logical)
+}
+
+fn subproject_targets(
+    scope_mod: &str,
+    dir_to_logical: &HashMap<String, String>,
+    known_gradle_modules: &BTreeSet<String>,
+) -> Vec<String> {
+    let scope_logical = dir_to_logical
+        .get(scope_mod)
+        .map(String::as_str)
+        .unwrap_or(scope_mod);
+    if scope_logical.is_empty() {
         known_gradle_modules
             .iter()
             .filter(|m| !m.is_empty())
             .cloned()
             .collect()
     } else {
-        let prefix = format!("{scope_mod}/");
+        let prefix = format!("{scope_logical}/");
         known_gradle_modules
             .iter()
-            .filter(|m| m.starts_with(&prefix))
+            .filter(|m| {
+                let logical = dir_to_logical
+                    .get(m.as_str())
+                    .map(String::as_str)
+                    .unwrap_or(m.as_str());
+                logical.starts_with(&prefix)
+            })
             .cloned()
             .collect()
     }
 }
 
-fn allproject_targets(scope_mod: &str, known_gradle_modules: &BTreeSet<String>) -> Vec<String> {
+fn allproject_targets(
+    scope_mod: &str,
+    dir_to_logical: &HashMap<String, String>,
+    known_gradle_modules: &BTreeSet<String>,
+) -> Vec<String> {
     let mut out = vec![scope_mod.to_string()];
-    out.extend(subproject_targets(scope_mod, known_gradle_modules));
+    out.extend(subproject_targets(
+        scope_mod,
+        dir_to_logical,
+        known_gradle_modules,
+    ));
     out
 }
 
 fn gradle_module_matches_name(
     module_path: &str,
     want: &str,
-    project_dirs: &HashMap<String, String>,
+    dir_to_logical: &HashMap<String, String>,
 ) -> bool {
-    if module_path.rsplit('/').next() == Some(want) {
-        return true;
-    }
-    project_dirs
-        .iter()
-        .any(|(proj_key, dir)| dir == module_path && proj_key.rsplit('/').next() == Some(want))
+    let logical = dir_to_logical
+        .get(module_path)
+        .map(String::as_str)
+        .unwrap_or(module_path);
+    logical.rsplit('/').next() == Some(want)
 }
 
 fn narrow_gradle_if_targets(
     cond: &str,
     targets: &[String],
     project_dirs: &HashMap<String, String>,
-) -> Vec<String> {
+    dir_to_logical: &HashMap<String, String>,
+) -> (Vec<String>, bool) {
     let mut c = cond.trim();
     while let Some(inner) = c.strip_prefix('(').and_then(|s| s.strip_suffix(')')) {
         c = inner.trim();
     }
     if c.contains("&&") || c.contains("||") {
-        return targets.to_vec();
+        return (targets.to_vec(), false);
     }
     let (lhs, neg, rhs) = if let Some((l, r)) = c.split_once("!=") {
         (l.trim(), true, r.trim())
     } else if let Some((l, r)) = c.split_once("==") {
         (l.trim(), false, r.trim())
     } else {
-        return targets.to_vec();
+        return (targets.to_vec(), false);
     };
     let Some((lit, tail)) = read_quoted_literal(rhs) else {
-        return targets.to_vec();
+        return (targets.to_vec(), false);
     };
     if !tail.trim().is_empty() {
-        return targets.to_vec();
+        return (targets.to_vec(), false);
     }
     match lhs {
-        "name" | "project.name" | "it.name" => targets
-            .iter()
-            .filter(|m| gradle_module_matches_name(m, &lit, project_dirs) != neg)
-            .cloned()
-            .collect(),
+        "name" | "project.name" | "it.name" => (
+            targets
+                .iter()
+                .filter(|m| gradle_module_matches_name(m, &lit, dir_to_logical) != neg)
+                .cloned()
+                .collect(),
+            true,
+        ),
         "path" | "project.path" | "it.path" => {
             let key = normalize_gradle_project_path(&lit);
             let want = project_dirs.get(&key).cloned().unwrap_or(key);
-            targets
-                .iter()
-                .filter(|m| (*m == &want) != neg)
-                .cloned()
-                .collect()
+            (
+                targets
+                    .iter()
+                    .filter(|m| (*m == &want) != neg)
+                    .cloned()
+                    .collect(),
+                true,
+            )
         }
-        _ => targets.to_vec(),
+        _ => (targets.to_vec(), false),
     }
 }
 
@@ -1537,6 +1596,7 @@ fn collect_gradle_script_deps(
     targets: &[String],
     cleaned: &str,
     project_dirs: &HashMap<String, String>,
+    dir_to_logical: &HashMap<String, String>,
     known_gradle_modules: &BTreeSet<String>,
     direct: &mut BTreeMap<String, BTreeSet<String>>,
 ) {
@@ -1546,7 +1606,7 @@ fn collect_gradle_script_deps(
     let bytes = cleaned.as_bytes();
     let mut i = 0usize;
     let mut quote: Option<u8> = None;
-    while i < bytes.len() {
+    'scan: while i < bytes.len() {
         if let Some(q) = quote {
             if bytes[i] == b'\\' && i + 1 < bytes.len() {
                 let ch = cleaned[i + 1..].chars().next().unwrap();
@@ -1572,6 +1632,7 @@ fn collect_gradle_script_deps(
                     targets,
                     body,
                     project_dirs,
+                    dir_to_logical,
                     known_gradle_modules,
                     direct,
                 );
@@ -1587,7 +1648,7 @@ fn collect_gradle_script_deps(
                     && let Some((_, tail)) = read_balanced_group(after_brace, b'{', b'}')
                 {
                     i = bytes.len() - tail.len();
-                    continue;
+                    continue 'scan;
                 }
             }
         }
@@ -1598,18 +1659,17 @@ fn collect_gradle_script_deps(
             if let Some(after_brace) = after.strip_prefix('{')
                 && let Some((deps_body, tail)) = read_balanced_group(after_brace, b'{', b'}')
             {
-                let refs = extract_gradle_project_refs_in_deps_block(
-                    deps_body,
-                    project_dirs,
-                    known_gradle_modules,
-                );
                 for from_mod in targets {
-                    for target in &refs {
-                        if target != from_mod {
-                            direct
-                                .entry(from_mod.clone())
-                                .or_default()
-                                .insert(target.clone());
+                    let refs = extract_gradle_project_refs_in_deps_block(
+                        deps_body,
+                        from_mod,
+                        project_dirs,
+                        dir_to_logical,
+                        known_gradle_modules,
+                    );
+                    for target in refs {
+                        if &target != from_mod {
+                            direct.entry(from_mod.clone()).or_default().insert(target);
                         }
                     }
                 }
@@ -1624,12 +1684,14 @@ fn collect_gradle_script_deps(
             if let Some(after_brace) = after.strip_prefix('{')
                 && let Some((body, tail)) = read_balanced_group(after_brace, b'{', b'}')
             {
-                let sub_targets = subproject_targets(scope_mod, known_gradle_modules);
+                let sub_targets =
+                    subproject_targets(scope_mod, dir_to_logical, known_gradle_modules);
                 collect_gradle_script_deps(
                     scope_mod,
                     &sub_targets,
                     body,
                     project_dirs,
+                    dir_to_logical,
                     known_gradle_modules,
                     direct,
                 );
@@ -1644,12 +1706,14 @@ fn collect_gradle_script_deps(
             if let Some(after_brace) = after.strip_prefix('{')
                 && let Some((body, tail)) = read_balanced_group(after_brace, b'{', b'}')
             {
-                let all_targets = allproject_targets(scope_mod, known_gradle_modules);
+                let all_targets =
+                    allproject_targets(scope_mod, dir_to_logical, known_gradle_modules);
                 collect_gradle_script_deps(
                     scope_mod,
                     &all_targets,
                     body,
                     project_dirs,
+                    dir_to_logical,
                     known_gradle_modules,
                     direct,
                 );
@@ -1668,7 +1732,9 @@ fn collect_gradle_script_deps(
             {
                 let explicit = extract_gradle_project_refs_in_deps_block(
                     cfg_args,
+                    scope_mod,
                     project_dirs,
+                    dir_to_logical,
                     known_gradle_modules,
                 );
                 let cfg_targets: Vec<String> = if !explicit.is_empty()
@@ -1677,15 +1743,16 @@ fn collect_gradle_script_deps(
                 {
                     explicit.into_iter().collect()
                 } else if cfg_args.contains("allprojects") {
-                    allproject_targets(scope_mod, known_gradle_modules)
+                    allproject_targets(scope_mod, dir_to_logical, known_gradle_modules)
                 } else {
-                    subproject_targets(scope_mod, known_gradle_modules)
+                    subproject_targets(scope_mod, dir_to_logical, known_gradle_modules)
                 };
                 collect_gradle_script_deps(
                     scope_mod,
                     &cfg_targets,
                     cfg_body,
                     project_dirs,
+                    dir_to_logical,
                     known_gradle_modules,
                     direct,
                 );
@@ -1701,13 +1768,18 @@ fn collect_gradle_script_deps(
                 && let Some((proj_body, tail)) = read_balanced_group(after_brace, b'{', b'}')
             {
                 if let Some((proj_spec, _)) = read_quoted_literal(proj_args) {
-                    let key = normalize_gradle_project_path(&proj_spec);
-                    let target_mod = project_dirs.get(&key).cloned().unwrap_or(key);
+                    let target_mod = resolve_gradle_project_spec(
+                        &proj_spec,
+                        scope_mod,
+                        project_dirs,
+                        dir_to_logical,
+                    );
                     collect_gradle_script_deps(
                         &target_mod,
                         std::slice::from_ref(&target_mod),
                         proj_body,
                         project_dirs,
+                        dir_to_logical,
                         known_gradle_modules,
                         direct,
                     );
@@ -1721,48 +1793,94 @@ fn collect_gradle_script_deps(
             if let Some(after_paren) = after.strip_prefix('(')
                 && let Some((cond, after_cond)) = read_balanced_group(after_paren, b'(', b')')
                 && let Some(after_brace) = after_cond.trim_start().strip_prefix('{')
-                && let Some((then_body, tail)) = read_balanced_group(after_brace, b'{', b'}')
+                && let Some((then_body, mut cur_tail)) =
+                    read_balanced_group(after_brace, b'{', b'}')
             {
-                let narrowed = narrow_gradle_if_targets(cond, targets, project_dirs);
+                let (narrowed, recognized) =
+                    narrow_gradle_if_targets(cond, targets, project_dirs, dir_to_logical);
                 collect_gradle_script_deps(
                     scope_mod,
                     &narrowed,
                     then_body,
                     project_dirs,
+                    dir_to_logical,
                     known_gradle_modules,
                     direct,
                 );
-                let after_then = tail.trim_start();
-                if let Some(after_else) = after_then.strip_prefix("else")
-                    && after_else
+                let mut remaining_targets: Vec<String> = if recognized {
+                    targets
+                        .iter()
+                        .filter(|t| !narrowed.contains(t))
+                        .cloned()
+                        .collect()
+                } else {
+                    targets.to_vec()
+                };
+                loop {
+                    let after_branch = cur_tail.trim_start();
+                    let Some(after_else) = after_branch.strip_prefix("else") else {
+                        break;
+                    };
+                    if !after_else
                         .chars()
                         .next()
                         .is_some_and(|c| c == '{' || c.is_whitespace())
-                    && let Some(after_else_brace) = after_else.trim_start().strip_prefix('{')
-                    && let Some((else_body, else_tail)) =
-                        read_balanced_group(after_else_brace, b'{', b'}')
-                {
-                    let else_targets: Vec<String> = if narrowed.len() < targets.len() {
-                        targets
-                            .iter()
-                            .filter(|t| !narrowed.contains(t))
-                            .cloned()
-                            .collect()
-                    } else {
-                        targets.to_vec()
-                    };
-                    collect_gradle_script_deps(
-                        scope_mod,
-                        &else_targets,
-                        else_body,
-                        project_dirs,
-                        known_gradle_modules,
-                        direct,
-                    );
-                    i = bytes.len() - else_tail.len();
-                    continue;
+                    {
+                        break;
+                    }
+                    let after_else_ws = after_else.trim_start();
+                    if let Some(after_if) = after_else_ws.strip_prefix("if")
+                        && after_if
+                            .chars()
+                            .next()
+                            .is_some_and(|c| c == '(' || c.is_whitespace())
+                        && let Some(after_if_paren) = after_if.trim_start().strip_prefix('(')
+                        && let Some((elif_cond, after_elif_cond)) =
+                            read_balanced_group(after_if_paren, b'(', b')')
+                        && let Some(after_elif_brace) =
+                            after_elif_cond.trim_start().strip_prefix('{')
+                        && let Some((elif_body, elif_tail)) =
+                            read_balanced_group(after_elif_brace, b'{', b'}')
+                    {
+                        let (elif_narrowed, elif_recognized) = narrow_gradle_if_targets(
+                            elif_cond,
+                            &remaining_targets,
+                            project_dirs,
+                            dir_to_logical,
+                        );
+                        collect_gradle_script_deps(
+                            scope_mod,
+                            &elif_narrowed,
+                            elif_body,
+                            project_dirs,
+                            dir_to_logical,
+                            known_gradle_modules,
+                            direct,
+                        );
+                        if elif_recognized {
+                            remaining_targets.retain(|t| !elif_narrowed.contains(t));
+                        }
+                        cur_tail = elif_tail;
+                        continue;
+                    }
+                    if let Some(after_else_brace) = after_else_ws.strip_prefix('{')
+                        && let Some((else_body, else_tail)) =
+                            read_balanced_group(after_else_brace, b'{', b'}')
+                    {
+                        collect_gradle_script_deps(
+                            scope_mod,
+                            &remaining_targets,
+                            else_body,
+                            project_dirs,
+                            dir_to_logical,
+                            known_gradle_modules,
+                            direct,
+                        );
+                        cur_tail = else_tail;
+                    }
+                    break;
                 }
-                i = bytes.len() - tail.len();
+                i = bytes.len() - cur_tail.len();
                 continue;
             }
         }
@@ -1773,12 +1891,14 @@ fn collect_gradle_script_deps(
 
 fn extract_gradle_project_refs_in_deps_block(
     deps_body: &str,
+    declaring_dir: &str,
     project_dirs: &HashMap<String, String>,
+    dir_to_logical: &HashMap<String, String>,
     known_gradle_modules: &BTreeSet<String>,
 ) -> BTreeSet<String> {
     let mut refs = BTreeSet::new();
 
-    // 1. project(":a:b") / project(':a:b') / project(path = ":a:b") / project(path: ':a:b')
+    // 1. project(":a:b") / project(':a:b') / project("models") / project(path = ":a:b")
     let mut rest = deps_body;
     while let Some(pos) = rest.find("project") {
         let before = pos
@@ -1808,8 +1928,12 @@ fn extract_gradle_project_refs_in_deps_block(
             }
         }
         if let Some((proj_spec, _)) = read_quoted_literal(inner) {
-            let key = normalize_gradle_project_path(&proj_spec);
-            let resolved = project_dirs.get(&key).cloned().unwrap_or(key);
+            let resolved = resolve_gradle_project_spec(
+                &proj_spec,
+                declaring_dir,
+                project_dirs,
+                dir_to_logical,
+            );
             refs.insert(resolved);
         }
         rest = tail;
